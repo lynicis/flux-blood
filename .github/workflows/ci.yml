@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            blood-sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            blood-sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+          - runner: macos-15
+            platform: macos-arm64
+            blood-sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+    defaults:
+      run:
+        shell: bash
+    env:
+      BLOOD_TOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install libcurl headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libcurl4-openssl-dev
+
+      - name: Install pinned Blood toolchain
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BLOOD_SHA256: ${{ matrix.blood-sha256 }}
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' package.blood)
+          if [[ "$version" != 0.0.25 ]]; then
+            echo 'Update the pinned Blood version and archive checksums to match package.blood.' >&2
+            exit 1
+          fi
+          archive="blood-$version-$PLATFORM.tar.gz"
+          install_dir="$RUNNER_TEMP/blood"
+          mkdir -p "$install_dir"
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$archive"
+          printf '%s  %s\n' "$BLOOD_SHA256" "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          test -s "$install_dir/std-store/sysroot.k2"
+          "$install_dir/blood" --version
+          echo "$install_dir" >> "$GITHUB_PATH"
+
+      - name: Fetch locked dependencies
+        run: |
+          # Frozen mode is offline and cannot populate a cold cache.
+          blood pkg fetch
+          git diff --exit-code HEAD -- package.lock
+
+      - name: Check
+        run: blood --frozen check
+
+      - name: Test
+        run: blood --frozen test
+
+      - name: Build release executable
+        run: |
+          mkdir -p bin
+          blood --frozen build --release -o bin/flux
+
+      - name: Verify versions
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' package.blood)
+          actual=$(bin/flux --version)
+          if [[ -z "$version" || "$actual" != "flux $version" ]]; then
+            printf 'Expected version from package.blood (flux %s), got %s\n' "$version" "$actual" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            printf 'Expected tag v%s, got %s\n' "$version" "$GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
+      - name: Archive tested executable
+        if: github.ref_type == 'tag'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/flux-$GITHUB_REF_NAME-$PLATFORM.tar.gz" -C bin flux
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: flux-${{ matrix.platform }}
+          path: ${{ runner.temp }}/flux-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
