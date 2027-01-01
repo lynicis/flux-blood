@@ -1,0 +1,23 @@
+namespace flux.dart
+
+test "package URIs resolve from package_config and reject escaped path separators" {
+    let config = r#"{"configVersion":2,"packages":[{"name":"demo","rootUri":"../local%20dependency","packageUri":"src/"}]}"#
+    let packages = package_table("/app/.dart_tool", config)?
+    let entry = "/app/test/suite.dart"
+    assert resolve(packages, entry, "package:demo/src/nested.dart")? == "/app/local dependency/src/src/nested.dart"
+    assert resolve(packages, entry, "foo.dart")? == "/app/test/foo.dart"
+    for uri in [" ../file.dart", "%2e%2e/secret.dart", "package:demo/../file.dart", "package:demo/%2f.dart", "package:demo/%5C.dart", "a%00.dart", "a%.dart", "file:///tmp/x.dart", "package:demo/not.dart "] {
+        assert (try resolve(packages, entry, uri)).is_err()
+    }
+}
+
+test "an import may not escape a package root via packageUri" {
+    let packages = package_table("/app/.dart_tool", r#"{"configVersion":2,"packages":[{"name":"demo","rootUri":"../","packageUri":"../outside"}]}"#)?
+    assert (try resolve(packages, "/app/test/suite.dart", "package:demo/file.dart")).is_err()
+}
+
+test "unsupported test flags stop at the separator" {
+    assert selection(["--", "-file.dart"])? == .Some("-file.dart")
+    assert (try selection(["-file.dart"])).is_err()
+    assert (try selection(["x.dart", "y.dart"])).is_err()
+}

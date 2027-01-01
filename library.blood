@@ -1,0 +1,148 @@
+namespace flux.dart
+
+pub struct Module { path: str, source: u64, imports: Vec<u64> = [], exports: Vec<(u64, u64)> = [], test_api: bool = false }
+pub struct Program { modules: Vec<Module> }
+struct Sources { libraries: Vec<flux.syntax.Library> = [], shared: Map<str, u64> = Map.new(), added: Vec<str> = [], retained: u64 = 0 }
+
+fn selection(args: Vec<str>) -> Option<str> fails { flux.Error } {
+    let options = true
+    let file: Option<str> = .None
+    for arg in args {
+        if options && arg == "--" { options = false; continue }
+        if file.is_some() || (options && arg.len() > 1 && arg.starts_with("-")) {
+            fail flux.Error { code: 2, message: "standalone Dart tests accept at most one file and no test options" }
+        }
+        file = .Some(arg.clone())
+    }
+    file
+}
+
+fn suites(root: str, file: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    if file is .Some(name) {
+        let path = std.path.join(root, name)
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        if path.ends_with(".dart") && (std.path.file_name(path) ?? "") != ".dart" && meta is .Some(std.sys.Stat { kind: .File, .. }) {
+            return [path]
+        }
+        fail loader_error("expected a Dart test file at $path")
+    }
+    let base = std.path.join(root, "test")
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(base)
+    if !(meta is .Some(std.sys.Stat { kind: .Dir, .. })) { fail loader_error("expected a test directory at $base") }
+    let dirs: Vec<str> = [base.clone()]
+    let found = Vec.new<str>()
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? break
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind == .Dir { dirs.push(std.path.join(dir, entry.name)); continue }
+            if !entry.name.ends_with("_test.dart") { continue }
+            let path = std.path.join(dir, entry.name)
+            if entry.kind == .Symlink {
+                let target: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+                if target is .Some(stat) { if stat.kind != .File { continue } }
+            } else if entry.kind != .File { continue }
+            found.push(path)
+        }
+    }
+    if found.is_empty() { fail loader_error("no *_test.dart suites found in $base") }
+    found.sort()
+    found
+}
+
+fn read_source(mut sources: Sources, path: str, reuse: bool) -> u64 needs { std.sys.Fs } fails { flux.Error } {
+    if reuse && sources.shared.get_view(path) is .Some(id) { return id.to_owned() }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail loader_error("reading $path")
+    if stat.kind != .File { fail loader_error("not a regular Dart source file: $path") }
+    let text = std.sys.Fs.read_text(path) ?? fail loader_error("reading $path")
+    let library = flux.syntax.parse(path, text)?
+    let id = sources.libraries.len()
+    sources.libraries.push(library)
+    let charge = if text.len() > 1024 { text.len() } else { 1024u64 }
+    if reuse && charge <= 1048576 - sources.retained {
+        sources.shared.insert(path.clone(), id)
+        sources.added.push(path.clone())
+        sources.retained += charge
+    }
+    id
+}
+
+// Drop suite-local ASTs, keeping only the bounded, successfully parsed shared imports.
+fn compact(mut sources: Sources, first: u64) {
+    let end = first
+    for path in sources.added {
+        let index = sources.shared.get(path) ?? continue
+        if index != end { sources.libraries.swap(index, end); sources.shared.insert(path.clone(), end) }
+        end += 1
+    }
+    sources.added.clear()
+    sources.libraries.truncate(end)
+}
+
+fn load(suite: str, packages: Packages, mut sources: Sources, reuse: bool) -> Program needs { std.sys.Fs } fails { flux.Error } {
+    let entry = std.path.normalize(suite)
+    let source = read_source(mut sources, entry, false)?
+    let ids = Map.new<str, u64>()
+    ids.insert(entry.clone(), 0)
+    let modules: Vec<Module> = [Module { path: entry, source }]
+    let index = 0u64
+    while index < modules.len() {
+        let library = modules[index].source
+        let path = modules[index].path.clone()
+        let count = sources.libraries[library].directives.len()
+        for i in 0..count {
+            let d = sources.libraries[library].directives[i].clone()
+            let uri = d.uri
+            let api = !d.exported && uri == "package:test/test.dart"
+            if !api && (uri.starts_with("dart:") || uri.starts_with("package:test/")) {
+                fail flux.syntax.diagnostic(path, d.line, "unsupported library `$uri`")
+            }
+            let action = if d.exported { "export" } else { "import" }
+            let target = try { resolve(packages, path, uri)? } catch {
+                e => fail flux.syntax.diagnostic(path, d.line, "$action `$uri`: ${e.message}"),
+            }
+            if api { modules[index].test_api = true; continue }
+            let other = ids.get(target) ?? modules.len()
+            if other == modules.len() {
+                if other == 512 { fail flux.syntax.diagnostic(path, d.line, "library count limit exceeded") }
+                let imported = try { read_source(mut sources, target, reuse)? } catch {
+                    e => fail flux.syntax.diagnostic(path, d.line, "$action `$uri`: ${e.message}"),
+                }
+                ids.insert(target.clone(), other)
+                modules.push(Module { path: target, source: imported })
+            }
+            if d.exported { modules[index].exports.push((d.line, other)) }
+            else if !modules[index].imports.contains(other) { modules[index].imports.push(other) }
+        }
+        index += 1
+    }
+    Program { modules }
+}
+
+pub fn execute(root: str, args: Vec<str>, _verbose: bool) -> i32
+    needs { std.sys.Fs, std.sys.Stdio } fails { flux.Error, std.sys.IoError } {
+    let file = try { selection(args)? } catch {
+        flux.Error { message, code } => { std.sys.Stdio.write_err_bytes("error: $message")?; return code },
+    }
+    let config = std.path.join(root, "dart_test.yaml")
+    if std.sys.Fs.exists(config)? { fail flux.syntax.diagnostic(config, 1, "dart_test.yaml is unsupported by the standalone runner") }
+    let paths = suites(root, file)?
+    let base = std.path.join(root, ".dart_tool")
+    let path = std.path.join(base, "package_config.json")
+    let data = std.sys.Fs.read_text(path) ?? fail loader_error("reading $path; copy the project's existing package configuration")
+    let packages = package_table(base, data)?
+    let sources = Sources {}
+    let failed = 0u64
+    for suite in paths {
+        let first = sources.libraries.len()
+        try {
+            let program = load(suite, packages, mut sources, paths.len() > 1)?
+            if !run(program, sources.libraries)? { failed += 1 }
+        } catch {
+            flux.Error { message, .. } => { std.sys.Stdio.eprintln(message); failed += 1 },
+            _ => ?,
+        }
+        if paths.len() > 1 { compact(mut sources, first) }
+    }
+    if failed != 0 { fail loader_error("$failed of ${paths.len()} suites failed") }
+    0
+}

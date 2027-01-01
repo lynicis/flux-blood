@@ -1,0 +1,13 @@
+namespace flux.kernel
+
+test "only exclusively test-owned errors may be isolated" {
+    provide { std.sys.Host } {
+        let suites: Vec<str> = ["/app/test/first.dart", "/app/test/second.dart"]
+        let test_error = "frontend_server reported 1 compilation error(s)\ntest/first.dart:12:3: Error: broken\n"
+        let sources = attributed("/app", suites, "", test_error)
+        assert sources.contains(suites[0]) && sources.len() == 1
+        assert attributed("/app", suites, "", "${test_error}package:app/shared.dart:1: Error: not found").is_empty()
+        assert attributed("/app", suites, "", "${test_error}Error: global diagnostic").is_empty()
+        assert attributed("/app", suites, "", "unexpected process exit").is_empty()
+    }
+}

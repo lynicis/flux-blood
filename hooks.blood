@@ -1,0 +1,222 @@
+namespace flux.hooks
+
+struct Package { name: str, dir: str, edges: Vec<str> }
+struct Plan { packages: Vec<Package> }
+
+@derive(std.Json)
+struct Manifest { basis: str, inputs: Map<str, str>, outputs: Map<str, str> }
+
+pub fn active(closure: Map<str, str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in closure.values_view() { if stat("$dir/hook/build.dart")?.is_some() { return true } }
+    false
+}
+
+fn graph(text: str, closure: Map<str, str>) -> Map<str, Vec<str>> fails { std.json.Bad, flux.Error } {
+    let doc = std.json.Cursor.new(text)
+    let roots: Vec<str> = doc.field("roots")?.decode()?
+    if roots.is_empty() { fail error("missing project package") }
+    let rows = doc.field("packages")?
+    let edges = Map.new<str, Vec<str>>()
+    while rows.next_elem()? is .Some(row) {
+        let name = row.field("name")?.as_str()?
+        if !closure.contains(name) { continue }
+        let deps: Vec<str> = row.field("dependencies")?.decode()?
+        if name == roots[0] && row.get_field("devDependencies")? is .Some(dev) {
+            let more: Vec<str> = dev.decode()?
+            for dep in move more { deps.push(dep) }
+        }
+        for dep in deps { if !closure.contains(dep) { fail error("package graph changed during hook preparation") } }
+        edges.insert(name, deps)
+    }
+    if edges.len() != closure.len() { fail error("package graph changed during hook preparation") }
+    edges
+}
+
+fn order(hooks: Vec<str>, edges: Map<str, Vec<str>>) -> Vec<str> needs { flux.cancel.Console } fails { flux.Error } {
+    let waiting = Map.new<str, Vec<str>>()
+    for name in hooks {
+        let pending = edges.get(name) ?? fail error("missing package $name")
+        let seen = Set.new<str>()
+        let _ = seen.insert(name.clone())
+        let requires_hooks = Vec.new<str>()
+        while !pending.is_empty() {
+            flux.cancel.check()?
+            let dep = pending.pop() ?? break
+            if !seen.insert(dep.clone()) { continue }
+            if hooks.contains(dep) { requires_hooks.push(dep) }
+            else {
+                let next = edges.get_view(dep) ?? fail error("missing dependency $dep")
+                for item in next { pending.push(item.clone()) }
+            }
+        }
+        waiting.insert(name.clone(), requires_hooks)
+    }
+    let result = Vec.new<str>()
+    while !waiting.is_empty() {
+        let found = false
+        for name in hooks {
+            let deps = waiting.get_view(name) ?? continue
+            let ready = true
+            for dep in deps { if waiting.contains(dep) { ready = false; break } }
+            if !ready { continue }
+            result.push(name.clone())
+            let _ = waiting.remove(name)
+            found = true
+            break
+        }
+        if !found { fail error("package dependency cycle contains multiple build hooks") }
+    }
+    result
+}
+
+fn plan(root: str, closure: Map<str, str>) -> Plan needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("$root/.dart_tool/package_graph.json")?
+    let edges = graph(text, closure) ?? fail error("package graph changed during hook preparation")
+    let hooks = Vec.new<str>()
+    for name in closure.keys_view() {
+        let dir = closure.get_view(name) ?? fail error("missing package $name")
+        let meta = stat("$dir/hook/build.dart")? ?? continue
+        if meta.kind != .File { fail error("build hook for $name is not a file") }
+        hooks.push(name.clone())
+    }
+    hooks.sort()
+    let ordered = order(hooks, edges)?
+    let packages = Vec.new<Package>()
+    for name in ordered {
+        let dir = closure.get(name) ?? fail error("missing package $name")
+        let deps = edges.remove(name) ?? fail error("missing dependencies for $name")
+        packages.push(Package { name: name.clone(), dir, edges: deps })
+    }
+    Plan { packages }
+}
+
+fn cached_assets(dir: str, plan: Plan, expected: Map<str, str>, types: Vec<str>) -> Assets
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let result = Assets {}
+    for pkg in plan.packages {
+        flux.cancel.check()?
+        let _ = read_output("$dir/${pkg.name}/output.json", pkg.name, types, mut result)?
+    }
+    if result.outputs.len() != expected.len() { fail error("hook cache manifest does not match output") }
+    for path in expected.keys_view() {
+        if result.outputs.get_view(path) != expected.get_view(path) { fail error("hook cache manifest does not match output") }
+    }
+    validate_destinations(result)?
+    result
+}
+
+fn run_hooks(root: str, sdk: flux.probe.Sdk, workspace: str, generation: str, plan: Plan, env: Vec<str>, defines: Map<str, str>,
+             config: str, types: Vec<str>, meta: str, mut inputs: Map<str, str>, mut compiler: Set<str>, mut launches: Vec<str>) -> Assets
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let routes = Map.new<str, Vec<Asset>>()
+    let result = Assets {}
+    let packages = "$root/.dart_tool/package_config.json"
+    let deadline = std.sys.Clock.now() + 120000000000
+    for pkg in plan.packages {
+        flux.cancel.check()?
+        let name = pkg.name
+        let dir = "$generation/$name"
+        std.sys.Fs.make_dir_all("$dir/shared")?
+        let input = "$dir/input.json"
+        let kernel = "$dir/hook.dill"
+        let wire = hook_input(name, pkg.dir, dir, config, defines, "$root/pubspec.yaml", pkg.edges, routes)?
+        std.sys.write_text(input, wire)?
+        let deps = compile_hook(sdk.dart, root, workspace, packages, "${pkg.dir}/hook/build.dart", kernel, deadline, "compiling build hook for $name")?
+        for path in deps.items_view() {
+            let _ = compiler.insert(path.clone())
+            observe(mut inputs, path)?
+        }
+        check_metadata(root, meta)?
+        execute_hook(sdk.dart, pkg.dir, workspace, packages, kernel, input, env, deadline, name)?
+        launches.push(name.clone())
+        let output = read_output("$dir/output.json", name, types, mut result)?
+        for path in output.dependencies {
+            if !absolute(path) { fail error("hook dependency must be an absolute path: $path") }
+            observe(mut inputs, path)?
+        }
+        routes.insert(name.clone(), output.assets_for_build)
+        std.sys.Fs.remove(input)?
+        std.sys.Fs.remove(kernel)?
+        std.sys.Fs.remove("$kernel.d")?
+    }
+    check_metadata(root, meta)?
+    validate_destinations(result)?
+    result
+}
+
+fn read_spec(text: str) -> yaml.Doc fails { flux.Error } {
+    let options = yaml.Options.default()
+    options.allow_duplicate_keys = false
+    yaml.parse_with(text, options) ?? fail error("invalid build hook pubspec")
+}
+
+pub fn prepare(root: str, sdk: flux.probe.Sdk, closure: Map<str, str>, workspace: str, assets: str, refresh: bool, verbose: bool) -> Prepared
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    flux.cancel.check()?
+    if !active(closure)? { return install_native(root, sdk, workspace, assets, refresh, verbose, Assets {}, "not_required", [])? }
+    let env = environment()?
+    let pubspec = std.sys.Fs.read_text("$root/pubspec.yaml")?
+    let spec = read_spec(pubspec)?
+    let types = asset_types(sdk, spec)?
+    let scope = sha("${sdk.root}\x00${std.json.encode(types)}")
+    let cache = "$root/.dart_tool/flux_test/bundles/hooks/$scope"
+    let writer = flux.bundle.writer(cache)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let meta = std.sys.Fs.read_text("$workspace/admitted-metadata") ?? fail error("package metadata changed during build hook preparation")
+    check_metadata(root, meta)?
+    let work = plan(root, closure)?
+    let before = basis(root, sdk, pubspec, types, meta, env, work, workspace)?
+    let known = Map.new<str, str>()
+    if flux.bundle.current_path(cache) is .Some(dir) && is_file("$dir/manifest.json") {
+        let previous: Option<Manifest> = try { .Some(std.json.decode<Manifest>(std.sys.Fs.read_text("$dir/manifest.json")?)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None,
+        }
+        if previous is .Some(old) {
+            for path in old.inputs.keys_view() { known.insert(path.clone(), fingerprint(path) ?? "unreadable") }
+            let reusable = !refresh && old.basis == before.digest
+            for path in old.inputs.keys_view() {
+                if known.get_view(path) != old.inputs.get_view(path) { reusable = false; break }
+            }
+            if reusable {
+                let hit: Option<Assets> = try cached_assets(dir, work, old.outputs, types)
+                if hit is .Some(found) {
+                    let acquired = try_pin(cache, dir)
+                    if move acquired is .Some(pin) {
+                        defer std.sys.Fs.close_quiet(move pin)
+                        check_metadata(root, meta)?
+                        if verbose { std.sys.Stdio.eprintln("flux: Flutter build hooks cache hit") }
+                        stage_data(found, assets)?
+                        return install_native(root, sdk, workspace, assets, refresh, verbose, found, "hit", [])?
+                    }
+                }
+            }
+        }
+    }
+    let defines = user_defines(spec)?
+    probe(sdk.dart, workspace, cache, before.dart, refresh, env)?
+    let generation = flux.bundle.new_generation(cache)?
+    let published = false
+    defer { if !published { std.sys.Fs.remove_tree(generation) ?? () } }
+    let start = if std.os.target() == .Linux { std.sys.Fs.lstat(generation)?.changed } else { std.sys.Clock.wall() }
+    let inputs = Map.new<str, str>()
+    let compiler = Set.new<str>()
+    let launches = Vec.new<str>()
+    let result = run_hooks(root, sdk, workspace, generation, work, env, defines, before.config, types, meta, mut inputs, mut compiler, mut launches)?
+    let final_spec = std.sys.Fs.read_text("$root/pubspec.yaml")?
+    let final_types = asset_types(sdk, read_spec(final_spec)?)?
+    let after = basis(root, sdk, final_spec, final_types, meta, env, work, workspace)?
+    let stable = before.digest == after.digest && stable_inputs(inputs, compiler, known, start, verbose)?
+    if !matches(result.outputs) { fail error("hook output changed during preparation") }
+    check_metadata(root, meta)?
+    if stable {
+        let manifest = Manifest { basis: before.digest, inputs, outputs: result.outputs.clone() }
+        std.sys.write_text("$generation/manifest.json", std.json.encode(manifest))?
+        flux.bundle.publish(cache, generation)?
+        published = true
+        if verbose { std.sys.Stdio.eprintln("flux: prepared Flutter build hooks") }
+    }
+    stage_data(result, assets)?
+    let status = if refresh { "refresh" } else { "miss" }
+    install_native(root, sdk, workspace, assets, refresh, verbose, result, status, move launches)?
+}

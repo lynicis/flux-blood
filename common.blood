@@ -1,0 +1,75 @@
+namespace flux
+
+pub struct Error { message: str, code: i32 = 1 }
+
+fn windows_uri(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    let uri = "file:"
+    if normalized.starts_with("//?/UNC/") {
+        uri.push("//")
+        std.enc.push_percent_bytes(mut uri, normalized[8..normalized.len()], .Path)
+    } else if normalized.starts_with("//?/") {
+        uri.push("///")
+        std.enc.push_percent_bytes(mut uri, normalized[4..normalized.len()], .Path)
+    } else {
+        if !normalized.starts_with("//") { uri.push("///") }
+        std.enc.push_percent_bytes(mut uri, normalized, .Path)
+    }
+    uri
+}
+
+pub fn file_uri(path: str) -> str {
+    if std.os.target() == .Windows { return windows_uri(path) }
+    let uri = "file://"
+    std.enc.push_percent_bytes(mut uri, path, .Path)
+    uri
+}
+
+test "Windows file URIs preserve UNC authorities and strip verbatim prefixes" {
+    assert windows_uri("\\\\server\\share\\a b") == "file://server/share/a%20b"
+    assert windows_uri("\\\\?\\UNC\\server\\share") == "file://server/share"
+    assert windows_uri("\\\\?\\C:\\app\\#") == "file:///C:/app/%23"
+    assert windows_uri("C:\\app") == "file:///C:/app"
+}
+
+pub struct Dependency {
+    name: str
+    constraint: str = "any"
+    source: str = "hosted"
+    url: str = "https://pub.dev"
+    path: str = ""
+    git_ref: str = ""
+    dev: bool = false
+}
+
+pub struct Manifest {
+    name: str
+    version: str = "0.0.0"
+    sdk: str = ""
+    flutter: str = ""
+    deps: Vec<Dependency> = []
+    overrides: Vec<Dependency> = []
+}
+
+pub struct Package {
+    dep: Dependency
+    manifest: Manifest
+    dir: str = ""
+    sha256: str = ""
+    archive: str = ""
+    resolved_ref: str = ""
+    retracted: bool = false
+    label: str = "transitive"
+}
+
+pub struct Project {
+    root: str
+    manifest: Manifest
+    cache: str
+    dart: str
+    sdk: str = ""
+    flutter: str = ""
+    locked: Vec<Package> = []
+    lock_text: Option<str> = .None
+    verbose: bool = false
+}

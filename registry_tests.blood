@@ -1,0 +1,280 @@
+namespace flux.registry
+
+fn archive_fixture(path: str) -> Vec<u8> fails { tar.Error } {
+    let spec = "name: widget\nversion: 1.2.3\n"
+    let data = "extracted archive\n"
+    let bytes = Vec.new<u8>()
+    let writer = tar.Writer.with_options(tar.Options.raw())
+    writer.write_entry(tar.Header.file("pubspec.yaml", spec.len()), spec, mut bytes)?
+    writer.write_entry(tar.Header.file(path, data.len()), data, mut bytes)?
+    writer.finish(mut bytes)?
+    std.compress.gzip.compress(bytes)
+}
+
+fn fixture_package() -> flux.Package {
+    flux.Package { dep: flux.Dependency { name: "widget" }, manifest: flux.Manifest { name: "widget", version: "1.2.3" } }
+}
+
+test "archive checksum failure leaves no package or hash" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-archive")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = temp.join("cache")?
+        let pkg = fixture_package()
+        pkg.sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let data = archive_fixture("lib/widget.dart")?
+        assert try { store_archive(pkg, cache, data)?; false } catch {
+            flux.Error { message, .. } => message.starts_with("checksum mismatch"),
+            _ => ?,
+        }
+        assert !std.sys.Fs.exists(temp.join("cache/hosted/pub.dev/widget-1.2.3")?)?
+        assert !std.sys.Fs.exists(temp.join("cache/hosted-hashes/pub.dev/widget-1.2.3.sha256")?)?
+    }
+}
+
+test "archive traversal does not write outside staging or leave a cache entry" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-traversal")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = temp.join("cache")?
+        let parent = temp.join("cache/hosted/pub.dev")?
+        let pkg = fixture_package()
+        std.sys.Fs.make_dir_all(parent)?
+        let guard = temp.join("cache/hosted/pub.dev/guard")?
+        std.sys.write_text(guard, "keep me")?
+        let data = archive_fixture("../guard")?
+        assert try { store_archive(pkg, cache, data)?; false } catch {
+            flux.Error { message, .. } => message.starts_with("extracting archive"),
+            _ => ?,
+        }
+        assert std.sys.Fs.read_text(guard)? == "keep me"
+        assert !std.sys.Fs.exists(temp.join("cache/hosted/pub.dev/widget-1.2.3")?)?
+        assert std.sys.Fs.list(parent)?.len() == 1
+    }
+}
+
+test "valid archive replaces an incomplete package and writes a pub cache hash" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-materialize")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = temp.join("cache")?
+        let dest = temp.join("cache/hosted/pub.dev/widget-1.2.3")?
+        std.sys.Fs.make_dir_all(dest)?
+        let stale = std.path.join(dest, "incomplete")
+        std.sys.write_text(stale, "old")?
+        let pkg = fixture_package()
+        let data = archive_fixture("lib/widget.dart")?
+        let hash = std.enc.hex_32(std.crypto.sha256(data))
+        pkg.sha256 = hash.upper()
+        store_archive(pkg, cache, data)?
+        assert std.sys.Fs.read_text(std.path.join(dest, "lib/widget.dart"))? == "extracted archive\n"
+        assert std.sys.Fs.read_text(temp.join("cache/hosted-hashes/pub.dev/widget-1.2.3.sha256")?)? == hash
+        assert !std.sys.Fs.exists(stale)?
+    }
+}
+
+test "pub.dev ustar version spelling preserves the long path prefix" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-ustar")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let bytes = Vec.new<u8>()
+        let writer = tar.Writer.for_format(.Ustar, tar.Options.standard())
+        let prefix = "example/an-unusually-long-component-name-for-path-preservation/another-also-long-directory-name-for-ustar"
+        let path = "$prefix/widget.txt"
+        writer.write_entry(tar.Header.file(path, 2), "ok", mut bytes)?
+        let spec = "name: widget\nversion: 1.2.3\n"
+        writer.write_entry(tar.Header.file("pubspec.yaml", spec.len()), spec, mut bytes)?
+        writer.finish(mut bytes)?
+        let block = bytes.view_of_mut()
+        block[264] = 32u8
+        for i in 148..156 { block[i] = 32u8 }
+        let checksum = 0u64
+        for i in 0..512 { checksum += block[i].to_u64() }
+        for i in 0..6 {
+            block[153 - i] = 48u8 + (checksum % 8).to_u8()
+            checksum /= 8
+        }
+        block[154] = 0u8
+        store_archive(fixture_package(), temp.path(), std.compress.gzip.compress(bytes))?
+        assert std.sys.Fs.read_text(temp.join("hosted/pub.dev/widget-1.2.3/$path")?)? == "ok"
+    }
+}
+
+test "corrupt gzip trailer is rejected even after a complete tar end marker" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-crc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let bytes = archive_fixture("lib/widget.dart")?
+        let end = bytes.len() - 8
+        let data = bytes.view_of_mut()
+        data[end] = data[end] ^ 1u8
+        assert try { store_archive(fixture_package(), temp.path(), bytes)?; false } catch {
+            flux.Error { message, .. } => message.starts_with("extracting archive"),
+            _ => ?,
+        }
+        assert !std.sys.Fs.exists(temp.join("hosted/pub.dev/widget-1.2.3")?)?
+    }
+}
+
+test "unchanged and revalidated registry metadata uses the original package body then honors no-store" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Transport } {
+        let temp = std.r#test.TempDir.with_prefix("flux-etag")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener)?
+        let port = std.sys.Net.local_port(listener)?
+        let root = temp.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let _ = all {
+                serve_registry_fixture(listener)?,
+                check_registry_fixture(root, port)?,
+            }
+        }
+    }
+}
+
+fn serve_registry_fixture(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, flux.Error, tar.Error } {
+    for i in 0..6 {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move conn)?
+        let read = std.bytes.Bytes.new()
+        while read.len() < 4096 {
+            let remaining = 4096 - read.len()
+            if std.sys.Net.recv_upto(conn, mut read, remaining)? == 0 { break }
+            if read.to_str()?.contains("\r\n\r\n") { break }
+        }
+        let headers = read.to_str()?.lower()
+        if i == 4 {
+            if !headers.starts_with("get /widget.tar.gz http/1.1\r\n") { fail flux.Error { message: "unexpected archive request" } }
+            let bytes = archive_fixture("lib/widget.dart")?
+            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${bytes.len()}\r\n\r\n")?
+            std.sys.Net.send(conn, bytes)?
+            continue
+        }
+        if i == 5 {
+            if !headers.starts_with("get /search http/1.1\r\n") { fail flux.Error { message: "unexpected search request" } }
+            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 15\r\n\r\n{\"packages\":[]}")?
+            continue
+        }
+        let conditional = headers.contains("\r\nif-none-match: \"metadata-v1\"\r\n")
+        if !headers.starts_with("get /api/packages/widget http/1.1\r\n") ||
+            conditional != (i == 1 || i == 2) {
+            fail flux.Error { message: "unexpected local fixture HTTP request" }
+        }
+        let body = if i == 3 { "invalid json" } else {
+            r#"{"name":"widget","versions":[{"version":"1.2.3","archive_url":"/widget.tar.gz","pubspec":{"name":"widget","version":"1.2.3"}}]}"#
+        }
+        let response = if i == 0 || i == 3 {
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"metadata-v1\"\r\nCache-Control: max-age=3600\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        } else if i == 2 {
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+        } else { "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nCache-Control: max-age=3600\r\n\r\n" }
+        std.sys.Net.send(conn, response)?
+    }
+}
+
+fn check_registry_fixture(root: str, port: u16) -> bool
+    needs { Transport, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let dep = flux.Dependency { name: "widget", url: "http://127.0.0.1:$port" }
+    let path = std.path.join(root, "flux/127.0.0.1_${port}/widget-versions.json")
+    let pkg = fixture_package()
+    for i in 0..3 {
+        let pkgs = releases(dep, root, flux.project.metadata_cache())?
+        assert pkgs[0].manifest.version == "1.2.3"
+        assert pkgs[0].archive == "http://127.0.0.1:$port/widget.tar.gz"
+        pkg = pkgs[0].clone()
+        assert std.sys.Fs.exists(path)? == (i < 2)
+        if i == 0 {
+            assert fetch_package(dep.name, dep.url, flux.project.metadata_cache(), true) { body =>
+                body.contains("\"version\":\"1.2.3\"")
+            }?
+        }
+    }
+    assert try { releases(dep, root, flux.project.metadata_cache())?; false } catch {
+        flux.Error { message, .. } => message.contains("invalid registry metadata"),
+        _ => ?,
+    }
+    assert !std.sys.Fs.exists(path)?
+    install(pkg, root)?
+    let pubspec = std.path.join(pkg.dir, "pubspec.yaml")
+    let before = std.sys.Fs.stat(pubspec)?
+    pkg.archive = "file:///must-not-be-read"
+    install(pkg, root)?
+    assert std.sys.Fs.stat(pubspec)?.inode == before.inode
+    assert std.sys.Fs.read_text(std.path.join(pkg.dir, "lib/widget.dart"))? == "extracted archive\n"
+    assert search_text("http://127.0.0.1:$port/search", "widget")? == r#"{"packages":[]}"#
+    true
+}
+
+test "release metadata preserves retraction and does not let pubspec replace release version" {
+    let body = r#"{"name":"widget","versions":[{"version":"1.0.0","archive_url":"/widget.tar.gz","pubspec":{"name":"widget","version":"1.0.0","dependencies":{"another":"^1.0.0"}}},{"version":"02.00.000","archive_url":"https://cdn.example/widget.tar.gz","archive_sha256":"hf","retracted":true,"pubspec":{"name":"widget","version":"1.0.0"}}]}"#
+    let dep = flux.Dependency { name: "widget", url: "https://example.org/" }
+    let releases = parse_releases(dep, "/tmp/cache", body)?
+    let latest = releases[0]
+    assert latest.retracted
+    assert latest.manifest.version == "2.0.0"
+    assert std.path.file_name_in(std.path.host_flavor(), latest.dir)? == "widget-2.0.0"
+    assert latest.sha256 == "hf"
+    assert latest.archive == "https://cdn.example/widget.tar.gz"
+    let stable = releases[1]
+    assert !stable.retracted
+    assert stable.archive == "https://example.org/widget.tar.gz"
+    assert stable.manifest.deps[0].constraint == "^1.0.0"
+}
+
+test "hosted metadata does not resolve path dependencies against cache or discard empty hashes" {
+    let dep = flux.Dependency { name: "widget" }
+    let body = r#"{"name":"widget","versions":[{"version":"1.0.0","archive_url":"/a","pubspec":{"name":"widget","dependencies":{"shared":{"path":"../shared"}}}}]}"#
+    let packages = parse_releases(dep, "/cached", body)?
+    assert packages[0].manifest.deps[0].path == "../shared"
+    let invalid = body.replace("\"archive_url\"", "\"archive_sha256\":\"\",\"archive_url\"")
+    assert (try parse_releases(dep, "/cached", invalid)).is_err()
+}
+
+test "git subdirectory cannot escape via a symlink and is not cached" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-git")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        let real = temp.join("repo/packages/widget")?
+        let outside = temp.join("outside")?
+        let cache = temp.join("cache")?
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.Fs.make_dir_all(outside)?
+        let spec = "name: widget\nversion: 1.2.3\n"
+        std.sys.write_text(std.path.join(real, "pubspec.yaml"), spec)?
+        std.sys.write_text(std.path.join(outside, "pubspec.yaml"), spec)?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "packages/other"))?
+        std.sys.write_text(std.path.join(repo, "packages/other/pubspec.yaml"), "name: other\nversion: 1.0.0\n")?
+        std.sys.Fs.symlink(outside, std.path.join(repo, "escape"))?
+        run_fixture_git(repo, ["init", "-q"])?
+        run_fixture_git(repo, ["add", "."])?
+        run_fixture_git(repo, ["-c", "user.email=test@example.org", "-c", "user.name=Fixture", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"])?
+        let dep = flux.Dependency { name: "widget", source: "git", url: repo.clone(), path: "escape" }
+        assert try { git(dep, cache)?; false } catch {
+            flux.Error { message, .. } => message.contains("escapes its checkout"),
+            _ => ?,
+        }
+        assert std.sys.Fs.list(std.path.join(cache, "git"))?.len() == 0
+        dep.path = "packages/widget"
+        let pkg = git(dep, cache)?
+        assert pkg.manifest.version == "1.2.3"
+        assert pkg.resolved_ref.len() == 40
+        assert std.sys.Fs.read_text(std.path.join(pkg.dir, "pubspec.yaml"))? == spec
+        std.sys.Fs.remove_tree(repo)?
+        let sibling = flux.Dependency { name: "other", source: "git", url: repo.clone(), path: "packages/other" }
+        let other = git_alias(sibling, cache, "widget", pkg.resolved_ref)?
+        assert other.manifest.name == "other" && other.resolved_ref == pkg.resolved_ref
+        dep.git_ref = pkg.resolved_ref.clone()
+        assert git(dep, cache)?.dir == pkg.dir
+    }
+}
+
+fn run_fixture_git(repo: str, move args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo.clone()
+    cmd.args = args
+    let _ = std.sys.Process.run(cmd)?
+}

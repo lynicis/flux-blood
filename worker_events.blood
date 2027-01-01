@@ -1,0 +1,198 @@
+namespace flux.worker
+
+pub struct Case { name: str, outcome: str }
+pub struct Results { launched: bool = false, passed: u64 = 0, failed: u64 = 0, skipped: u64 = 0, cases: Vec<Case> = [] }
+struct Live { name: str, hook: bool = false, outcome: str = "", done: bool = false, closed: bool = false }
+struct Run {
+    path: str
+    expanded: bool
+    probe: str
+    deadline: u64
+    channels: Set<u64>
+    live: Vec<Live> = []
+    results: Results = Results {}
+}
+
+fn text(obj: std.json.Cursor, field: str) -> str fails { flux.Error } {
+    let found = obj.field(field) ?? fail protocol("missing string field $field")
+    found.as_str() ?? fail protocol("missing string field $field")
+}
+
+fn diagnostic(path: str, message: str) needs { std.sys.Stdio } {
+    if !path.is_empty() { std.sys.Stdio.eprintln("$path: $message") }
+}
+
+fn case_event(mut live: Live, body: Option<std.json.Cursor>, path: str)
+    needs { std.sys.Stdio } fails { flux.Error } {
+    let name = live.name
+    if live.closed { fail protocol("event after case channel closed: $name") }
+    let .Some(event) = body else {
+        if !live.done { fail protocol("case channel closed before completion: $name") }
+        live.closed = true
+        return
+    }
+    match text(event, "type")? {
+        "state-change" => {
+            let outcome = match text(event, "result")? {
+                "success" => "passed",
+                "error" | "failure" => "failed",
+                "skipped" => "skipped",
+                other => fail protocol("unexpected result $other for $name"),
+            }
+            match text(event, "status")? {
+                "running" if !live.done && outcome == "passed" => { live.outcome = "" },
+                "running" | "pending" if !live.done && outcome == "skipped" && live.outcome != "failed" => { live.outcome = outcome },
+                "complete" if live.outcome != "failed" || outcome == "failed" => { live.outcome = outcome },
+                status => fail protocol("unexpected case state $status for $name"),
+            }
+        },
+        "error" => {
+            live.outcome = "failed"
+            let err = event.field("error") ?? fail protocol("missing case error")
+            diagnostic(path, "$name: ${text(err, "toString")?}\n${text(err, "stackChain")?}")
+        },
+        "message" => {
+            let message = text(event, "text")?
+            match text(event, "message-type")? {
+                "print" => diagnostic(path, "$name: $message"),
+                "skip" => (),
+                kind => fail protocol("unexpected case message $kind"),
+            }
+        },
+        "complete" => {
+            if live.done || live.outcome.is_empty() { fail protocol("unexpected completion for $name") }
+            live.done = true
+        },
+        kind => fail protocol("unexpected case event $kind"),
+    }
+}
+
+fn envelope(mut packet: std.json.Cursor) -> (u64, Option<std.json.Cursor>) fails { std.json.Bad, flux.Error } {
+    let .Some(first) = packet.next_elem()? else { fail protocol("missing MultiChannel ID") }
+    let id = first.as_u64()?
+    let rest = packet
+    let has_data = rest.next_elem()?.is_some()
+    if (has_data && rest.next_elem()?.is_some()) || !rest.at_end() {
+        fail protocol("invalid MultiChannel envelope length")
+    }
+    (id, packet.next_elem()?)
+}
+
+fn suite_event(body: std.json.Cursor, path: str) needs { std.sys.Stdio } fails { flux.Error, std.json.Bad } {
+    match text(body, "type")? {
+        "print" => diagnostic(path, text(body, "line")?),
+        "loadException" => fail protocol("could not load suite: ${text(body, "message")?}"),
+        "error" => {
+            let err = body.field("error")?
+            let message = text(err, "toString")?
+            diagnostic(path, "Test Suite: $message\n${text(err, "stackChain")?}")
+            fail protocol("suite error: $message")
+        },
+        kind => fail protocol("unexpected suite event $kind"),
+    }
+}
+
+fn event(mut state: Run, message: str) needs { std.sys.Stdio } fails { flux.Error, std.json.Bad } {
+    let packet = std.json.Cursor.new(message)
+    let (id, body) = envelope(mut packet)?
+    if id == 0 {
+        if body is .Some(data) { suite_event(data, state.path)? }
+        return
+    }
+    if id % 2 != 0 || id / 2 > state.live.len() { fail protocol("unknown case channel $id") }
+    case_event(mut state.live[id / 2 - 1], body, state.path)?
+}
+
+fn report(mut state: Run, name: str, outcome: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if state.expanded { std.sys.Stdio.write_out("${state.path}: $name: $outcome\n")? }
+    state.results.cases.push(Case { name: name.clone(), outcome: outcome.clone() })
+}
+
+fn run_case(fd: std.os.Fd, mut state: Run, item: std.json.Cursor, hook: bool) -> bool
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, flux.cancel.Console }
+    fails { flux.Error, std.json.Bad, std.sys.IoError, std.Malformed } {
+    if hook && item.kind()? == .Null { return true }
+    let name = text(item, "name")?
+    if !hook && !state.probe.is_empty() && name != state.probe { fail protocol("unexpected SDK probe case $name") }
+    let channel = item.field("channel")?.as_u64()?
+    if channel % 2 != 1 || channel == std.u64.MAX || !state.channels.insert(channel) {
+        fail protocol("invalid or duplicate case channel $channel")
+    }
+    let i = state.live.len()
+    state.live.push(Live { name: name.clone(), hook })
+    send(fd, "[${channel + 1},{\"channel\":${2 * i + 1},\"command\":\"run\"}]")?
+    while !state.live[i].done {
+        let .Some(message) = receive(fd, state.deadline)? else { fail protocol("flutter_tester closed while running $name") }
+        event(mut state, message)?
+    }
+    let outcome = state.live[i].outcome.clone()
+    if !hook || outcome == "failed" { report(mut state, name, outcome)? }
+    outcome != "failed"
+}
+
+fn execute(fd: std.os.Fd, mut state: Run, entry: std.json.Cursor, depth: u64)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, flux.cancel.Console }
+    fails { flux.Error, std.json.Bad, std.sys.IoError, std.Malformed } {
+    if depth > 128 { fail protocol("suite group nesting limit exceeded") }
+    let meta = entry.field("metadata")?
+    if meta.get_field("onPlatform")? is .Some(platform) {
+        let entries = platform
+        if entries.next_elem()?.is_some() { fail protocol("worker did not resolve platform-specific metadata") }
+    }
+    let skip = meta.opt_bool("skip")? ?? false
+    match text(entry, "type")? {
+        "test" if skip => {
+            state.results.skipped += 1
+            report(mut state, text(entry, "name")?, "skipped")?
+        },
+        "test" => { let _ = run_case(fd, mut state, entry, false)? },
+        "group" => {
+            let entries = entry.field("entries")?
+            let .Some(first) = entries.next_elem()? else { return }
+            if skip || run_case(fd, mut state, entry.field("setUpAll")?, true)? {
+                execute(fd, mut state, first, depth + 1)?
+                while entries.next_elem()? is .Some(child) { execute(fd, mut state, child, depth + 1)? }
+            }
+            if !skip { let _ = run_case(fd, mut state, entry.field("tearDownAll")?, true)? }
+        },
+        kind => fail protocol("unexpected suite entry $kind"),
+    }
+}
+
+fn listen(fd: std.os.Fd, mut state: Run, suite: str)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, flux.cancel.Console }
+    fails { flux.Error, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let os = match std.os.target() { .MacOs => "mac-os", .Windows => "windows", _ => "linux" }
+    let initial = r#"[0,{"type":"initial","platform":{"runtime":"vm","compiler":"kernel","os":"OS","inGoogle":false},"metadata":{"timeout":{"scaleFactor":1},"tags":[],"onPlatform":[],"forTag":{}},"path":PATH,"asciiGlyphs":false,"platformVariables":["vm"],"collectTraces":false,"noRetry":false,"allowDuplicateTestNames":true,"foldTraceExcept":[],"foldTraceOnly":[],"ignoreTimeouts":false}]"#
+    send(fd, initial.replace("OS", os).replace("PATH", std.json.encode(suite)))?
+    loop {
+        let .Some(message) = receive(fd, state.deadline)? else { fail protocol("flutter_tester closed before suite discovery") }
+        let packet = std.json.Cursor.new(message)
+        let (id, data) = envelope(mut packet)?
+        if id != 0 { fail protocol("unexpected channel before suite discovery") }
+        let .Some(body) = data else { fail protocol("suite channel closed before discovery") }
+        if text(body, "type")? == "success" {
+            let root = body.field("root")?
+            if text(root, "type")? != "group" { fail protocol("expected suite root group") }
+            execute(fd, mut state, root, 0)?
+            break
+        }
+        suite_event(body, state.path)?
+    }
+    let stop = std.sys.Clock.now() + 2000000000
+    if state.deadline == 0 || stop < state.deadline { state.deadline = stop }
+    send(fd, r#"[0,{"type":"close"}]"#)?
+    while receive(fd, state.deadline)? is .Some(message) { event(mut state, message)? }
+}
+
+fn finish(mut state: Run) -> Results {
+    let results = std.mem.replace(mut state.results, Results {})
+    for live in state.live {
+        if live.outcome == "failed" { results.failed += 1 }
+        else if !live.hook && live.done {
+            if live.outcome == "passed" { results.passed += 1 }
+            else if live.outcome == "skipped" { results.skipped += 1 }
+        }
+    }
+    results
+}

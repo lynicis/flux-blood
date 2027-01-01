@@ -1,0 +1,74 @@
+namespace flux
+
+fn project_root(start: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = start.clone()
+    loop {
+        let manifest = std.path.OsPath.from_str(std.path.join(dir, "pubspec.yaml"))
+        let found = try { std.sys.Fs.stat_follow_os(manifest)?.kind == .File } catch {
+            std.sys.IoError { kind: .NotFound | .NotDir, .. } => false,
+            _ => ?,
+        }
+        if found { return dir }
+        dir = std.path.parent(dir) ?? break
+    }
+    fail Error { message: "could not find pubspec.yaml in $start or any parent directory" }
+}
+
+fn run(argv: Vec<str>) -> i32
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, flux.cancel.Console, std.tasks.Tasks, flux.registry.Transport }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    if argv.len() == 1 && argv[0] == "__flux_compiler_daemon_v1" { return flux.flutter.daemon()? }
+    let opts = parse(argv)?
+    let cmd = opts.command
+    if opts.version { std.sys.Stdio.write_out("flux 0.3.0\n")?; return 0 }
+    if argv.is_empty() { std.sys.Stdio.write_err_bytes(help_text(""))?; return 2 }
+    if opts.help { std.sys.Stdio.write_out(help_text(cmd))?; return 0 }
+    let start = if opts.directory.is_empty() { std.sys.Fs.resolve(".")? }
+        else if std.path.OsPath.from_str(opts.directory).is_absolute() { opts.directory.clone() }
+        else { std.path.join(std.sys.Fs.resolve(".")?, opts.directory) }
+    let root = match cmd {
+        "init" | "run" | "search" | "info" => start,
+        _ => project_root(start)?,
+    }
+    match cmd {
+        "init" | "run" | "clean" => flux.scripts.execute(cmd, root, opts.args, opts.verbose)?,
+        "get" | "add" | "remove" | "upgrade" => flux.packages.execute(cmd, root, opts.args, opts.verbose)?,
+        "test" => {
+            if flux.flutter.detect(root)? {
+                flux.cancel.install()?
+                defer flux.cancel.restore()
+                try { flux.flutter.execute(root, opts.args, opts.verbose)? } catch {
+                    err => { if flux.cancel.interrupted() { return 130 }; fail err },
+                }
+            } else { flux.dart.execute(root, opts.args, opts.verbose)? }
+        },
+        _ => flux.inspect.execute(cmd, root, opts.args, opts.verbose)?,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, flux.cancel.Console, std.tasks.PoolTasks, flux.registry.Transport } {
+        try { run(std.os.args())?.to_u8() } catch {
+            Error { message, code } => {
+                std.sys.Stdio.eprintln("error: $message")
+                code.to_u8()
+            },
+            std.sys.IoError { path, kind } => {
+                let reason = match kind {
+                    .NotFound => "No such file or directory",
+                    .Denied | .NotPermitted => "Permission denied",
+                    .Exists => "File exists",
+                    .NotDir => "Not a directory",
+                    .IsDir => "Is a directory",
+                    .NotEmpty => "Directory not empty",
+                    .BrokenPipe => "Broken pipe",
+                    .Other { code } => "OS error $code",
+                    _ => "I/O error",
+                }
+                std.sys.Stdio.eprintln("error: $path: $reason")
+                1
+            },
+            std.Malformed { at } => { std.sys.Stdio.eprintln("error: malformed input at byte $at"); 1 },
+        }
+    }
+}

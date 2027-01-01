@@ -1,0 +1,219 @@
+namespace flux.packages
+
+priv struct InstallOptions {
+    offline: bool = false
+    dry_run: bool = false
+    dev: bool = false
+    dart_version: str = ""
+    names: Vec<str> = []
+}
+
+priv fn options(args: Vec<str>) -> InstallOptions {
+    let opts = InstallOptions {}
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--" => {
+                for j in i..args.len() { opts.names.push(args[j].clone()) }
+                break
+            },
+            "--offline" => opts.offline = true,
+            "--dry-run" => opts.dry_run = true,
+            "--dev" => opts.dev = true,
+            "--dart-version" => { opts.dart_version = args[i].clone(); i += 1 },
+            _ => opts.names.push(arg.clone()),
+        }
+    }
+    opts
+}
+
+priv fn parse_spec(spec: str) -> (str, str) fails { flux.Error } {
+    let end = spec.len()
+    let split = std.num.min(spec.find("@") ?? end, spec.find(":") ?? end)
+    let name = spec[0..split]
+    if name.is_empty() { fail flux.Error { message: "invalid package name ``" } }
+    let bytes: [u8] = name
+    for c in bytes {
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != 95u8 {
+            fail flux.Error { message: "invalid package name `$name`" }
+        }
+    }
+    if split == end { return (name.clone(), "") }
+    let constraint = spec[(split + 1)..end]
+    if std.text.trim_view(constraint).is_empty() {
+        fail flux.Error { message: "empty version constraint for `$name`" }
+    }
+    (name.clone(), constraint.clone())
+}
+
+fn stable(version: str) -> bool {
+    let build = version.find("+") ?? version.len()
+    !version[0..build].contains("-")
+}
+
+fn latest(releases: Vec<flux.Package>, name: str) -> str fails { flux.Error } {
+    if releases.is_empty() { fail flux.Error { message: "package `$name` has no published versions" } }
+    let fallback: Option<u64> = .None
+    for i in 0..releases.len() {
+        if releases[i].retracted { continue }
+        let v = releases[i].manifest.version
+        if stable(v) { return "^$v" }
+        if fallback.is_none() { fallback = .Some(i) }
+    }
+    "^${releases[fallback ?? 0].manifest.version}"
+}
+
+fn join(base: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), base, name) }
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+fn edit_manifest(project: flux.Project, cmd: str, opts: InstallOptions, mut seed: Vec<flux.Package>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, flux.registry.Transport }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(join(project.root, "pubspec.yaml"))?
+    if cmd == "add" {
+        let section = if opts.dev { "dev_dependencies" } else { "dependencies" }
+        let other = if opts.dev { "dependencies" } else { "dev_dependencies" }
+        for spec in opts.names {
+            let (name, requested) = parse_spec(spec)?
+            if !requested.is_empty() {
+                try { let _ = flux.version.matches(requested, "0.0.0")? } catch {
+                    flux.Error { message, .. } => fail flux.Error { message: "invalid constraint for `$name`: $message" },
+                }
+            }
+            let releases = flux.registry.releases(flux.Dependency { name: name.clone() }, project.cache, flux.project.metadata_cache())?
+            let chosen = if requested.is_empty() { latest(releases, name)? } else { requested }
+            for release in move releases { seed.push(move release) }
+            text = edit_dependency(text, other, name, .None)?
+            text = edit_dependency(text, section, name, .Some(render_constraint(chosen)))?
+        }
+    } else {
+        let direct = Set.new<str>()
+        for dep in project.manifest.deps { direct.insert(dep.name.clone()) }
+        for name in opts.names {
+            if !direct.contains(name) { fail flux.Error { message: "`$name` is not a direct dependency" } }
+            text = edit_dependency(text, "dependencies", name, .None)?
+            text = edit_dependency(text, "dev_dependencies", name, .None)?
+        }
+    }
+    text
+}
+
+fn print_changes(old: Vec<flux.Package>, new: Vec<flux.Package>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Both the lock reader and solver order their results by package name.
+    let i = 0u64
+    for pkg in new {
+        let name = pkg.dep.name
+        let version = pkg.manifest.version
+        while i < old.len() && old[i].dep.name < name { i += 1 }
+        if i == old.len() || old[i].dep.name != name {
+            say("+ $name $version")?
+        } else if old[i].manifest.version != version {
+            say("> $name $version (was ${old[i].manifest.version})")?
+        }
+    }
+    i = 0
+    for pkg in old {
+        let name = pkg.dep.name
+        while i < new.len() && new[i].dep.name < name { i += 1 }
+        if i == new.len() || new[i].dep.name != name { say("- $name ${pkg.manifest.version}")? }
+    }
+}
+
+fn missing_hosted(pkg: flux.Package) -> bool needs { std.sys.Fs } {
+    pkg.dep.source == "hosted" && flux.project.file_stat(join(pkg.dir, "pubspec.yaml")).is_none()
+}
+
+priv fn download(pkg: flux.Package, cache: str) needs { std.sys.Fs, flux.registry.Transport } fails { flux.Error } {
+    try { flux.registry.install(pkg, cache)? } catch {
+        std.sys.IoError { kind, path } => fail flux.Error { message: "installing ${pkg.dep.name} at $path: $kind" },
+        _ => ?,
+    }
+}
+
+priv fn materialize(packages: Vec<flux.Package>, cache: str, locked: bool, dry_run: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error, std.sys.IoError } {
+    let missing = Vec.new<u64>()
+    for i in 0..packages.len() {
+        if !missing_hosted(packages[i]) { continue }
+        if dry_run { return false }
+        missing.push(i)
+    }
+    if missing.is_empty() { return true }
+    say("Downloading packages...")?
+    let result = std.tasks.all_n(missing.len(), 16) { i => try download(packages[missing[i]], cache) }
+    // A canonical archive may have disappeared; let online solving consult current metadata.
+    if locked { return result.is_ok() }
+    let _ = result?
+    true
+}
+
+fn lock_get(project: flux.Project, opts: InstallOptions) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    if project.lock_text.is_none() {
+        if opts.offline { fail flux.Error { message: "no pubspec.lock; run `flux get` without --offline first" } }
+        return false
+    }
+    flux.resolver.check_root(project)?
+    if opts.offline {
+        flux.resolver.verify_direct_lock(project)?
+    } else {
+        if (try flux.resolver.verify_direct_lock(project)).is_err() { return false }
+        if !materialize(project.locked, project.cache, true, opts.dry_run)? { return false }
+    }
+    // Re-validate the entire reachable graph before accepting a lock hit.
+    let packages = try { flux.resolver.solve(project, false, [], true)? } catch {
+        error => { if opts.offline { fail error }; return false },
+    }
+    if opts.dry_run {
+        say("Dry run: no files were changed.")?
+    } else {
+        flux.project.write_locked(project, packages)?
+        say("Got dependencies!")?
+    }
+    true
+}
+
+pub fn execute(cmd: str, root: str, args: Vec<str>, verbose: bool) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let opts = options(args)
+    if opts.names.is_empty() && (cmd == "add" || cmd == "remove") {
+        fail flux.Error { message: "provide at least one package to $cmd" }
+    }
+    if cmd == "get" && !verbose && !opts.dry_run && flux.warm.restore(root, opts.dart_version)? {
+        say("Got dependencies!")?
+        return 0
+    }
+    let project = flux.project.load(root, opts.dart_version, verbose)?
+    if cmd == "get" && lock_get(project, opts)? { return 0 }
+    let seed = Vec.new<flux.Package>()
+    let edited: Option<str> = if cmd == "add" || cmd == "remove" { .Some(edit_manifest(project, cmd, opts, mut seed)?) } else { .None }
+    if edited is .Some(text) {
+        let overrides = flux.project.read_optional(join(root, "pubspec_overrides.yaml"))?
+        project.manifest = flux.project.root_manifest(text, overrides, root)?
+    }
+    if cmd == "upgrade" && !opts.names.is_empty() {
+        let names = Set.new<str>()
+        for pkg in project.locked { names.insert(pkg.dep.name.clone()) }
+        for name in opts.names {
+            if !names.remove(name) { fail flux.Error { message: "`$name` is not in pubspec.lock" } }
+        }
+    }
+    say("Resolving dependencies...")?
+    let packages = flux.resolver.solve_seeded(project, cmd == "upgrade", opts.names, false, move seed)?
+    print_changes(project.locked, packages)?
+    if opts.dry_run {
+        say("Dry run: no files were changed.")?
+        return 0
+    }
+    materialize(packages, project.cache, false, false)?
+    if edited is .Some(text) { std.sys.Fs.write_atomic(join(root, "pubspec.yaml"), text)? }
+    flux.project.write(project, packages)?
+    say("Got dependencies!")?
+    0
+}

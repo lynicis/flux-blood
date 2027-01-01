@@ -1,0 +1,149 @@
+namespace flux.hooks
+
+const CODE: str = "code_assets/code"
+const DATA: str = "data_assets/data"
+
+@derive(std.Json)
+struct Asset { r#type: str, encoding: std.json.Value }
+
+@derive(std.Json)
+struct Output {
+    timestamp: str
+    status: Option<str> = .None
+    assets: Vec<Asset> = []
+    assets_for_build: Vec<Asset> = []
+    assets_for_linking: Map<str, Vec<Asset>> = Map.new()
+    dependencies: Vec<str> = []
+}
+
+struct Code { id: str, mode: str, file: str, uri: str }
+struct Assets {
+    data: Map<str, str> = Map.new()
+    code: Vec<Code> = []
+    outputs: Map<str, str> = Map.new()
+}
+
+fn error(message: str) -> flux.Error { flux.Error { message: message.clone() } }
+fn unsupported(message: str) -> flux.Error { flux.Error { message: message.clone(), code: 7 } }
+
+pub fn valid_asset_name(name: str) -> bool {
+    if name.is_empty() || name.contains("\\") || name.contains("\x00") { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." || (std.os.target() == .Windows && part.contains(":")) { return false }
+    }
+    true
+}
+
+fn destination(name: str) -> str {
+    if std.os.target() == .Windows { std.text.lower(name) } else { name.clone() }
+}
+
+fn basename(path: str) -> str fails { flux.Error } {
+    let normalized = if std.os.target() == .Windows { path.replace("\\", "/") } else { path.clone() }
+    std.path.file_name(normalized) ?? fail error("invalid native library basename")
+}
+
+fn validate_destinations(assets: Assets) fails { flux.Error } {
+    let keys = Set.new<str>()
+    for key in assets.data.keys_view() {
+        if !keys.insert(destination(key)) { fail error("duplicate hook data destination $key") }
+    }
+    for key in keys.items_view() {
+        for i in 0..key.len() {
+            if key.byte(i) == '/' && keys.contains(key[0..i]) { fail error("conflicting hook data destinations ${key[0..i]} and $key") }
+        }
+    }
+    let names = Set.new<str>()
+    for code in assets.code {
+        if code.file.is_empty() { continue }
+        let name = basename(code.file)?
+        if !names.insert(destination(name)) { fail error("duplicate hook library destination $name") }
+    }
+}
+
+fn field(value: std.json.Value, key: str) -> str {
+    let v = value.get_view(key) ?? return ""
+    v.as_str() ?? ""
+}
+
+fn validate_asset(asset: Asset, package: str, routed: bool) -> Code needs { std.sys.Fs } fails { flux.Error } {
+    let kind = asset.r#type
+    let encoding = asset.encoding
+    if !encoding.is_object() || kind.is_empty() { fail error("invalid build hook asset") }
+    let required = false
+    let id = ""
+    let mode = ""
+    let uri = ""
+    if kind == DATA {
+        if field(encoding, "package") != package { fail error("invalid hook data asset package") }
+        let name = field(encoding, "name")
+        if !valid_asset_name(name) { fail error("invalid hook data asset name $name") }
+        id = flux.bundle.hook_data_key(package, name)?
+        required = true
+    } else if kind == CODE {
+        id = field(encoding, "id")
+        let prefix = "package:$package/"
+        if !id.starts_with(prefix) || !valid_asset_name(id[prefix.len()..id.len()]) { fail error("invalid hook code asset ID") }
+        let link = encoding.get_view("link_mode") ?? fail error("code asset requires a link mode")
+        mode = field(link, "type")
+        if mode == "dynamic_loading_bundle" || (mode == "static" && routed) { required = true }
+        else if mode == "dynamic_loading_system" {
+            uri = field(link, "uri")
+            if uri.is_empty() || uri.contains("\x00") { fail error("invalid system code asset path") }
+        } else if mode != "dynamic_loading_process" && mode != "dynamic_loading_executable" {
+            fail unsupported("unsupported hook code asset link mode")
+        }
+    } else if kind == "hooks/metadata" {
+        if !routed || field(encoding, "key").is_empty() { fail error("invalid hook metadata routing or key") }
+        return Code { id, file: "", mode, uri }
+    } else { fail unsupported("unsupported build hook asset protocol: $kind") }
+    let file = ""
+    if required || (encoding.get_view("file") is .Some(v) && !v.is_null()) {
+        file = field(encoding, "file")
+        if !absolute(file) || !is_file(file) { fail error("missing or invalid hook asset file $file") }
+    }
+    Code { id, file, mode, uri }
+}
+
+fn read_output(path: str, package: str, types: Vec<str>, mut result: Assets) -> Output
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    if !is_file(path) { fail error("missing build hook output for $package") }
+    let text = std.sys.Fs.read_text(path) ?? fail error("reading build hook output for $package")
+    let output = std.json.decode<Output>(text) ?? fail error("reading build hook output for $package: invalid hook output")
+    if output.status is .Some(status) && status != "success" { fail error("hook did not report success") }
+    if !output.assets_for_linking.is_empty() { fail error("hook routed assets to a link hook with linking disabled") }
+    let data_ids = Set.new<str>()
+    for routed in [false, true] {
+        let code_ids = Set.new<str>()
+        let list = if routed { output.assets_for_build.view_of() } else { output.assets.view_of() }
+        for asset in list {
+            let entry = validate_asset(asset, package, routed)?
+            if !entry.file.is_empty() { observe(mut result.outputs, entry.file)? }
+            if entry.id.is_empty() { continue }
+            if entry.mode.is_empty() {
+                if !types.contains(DATA) { fail error("hook data assets require enabled dart data assets") }
+                if !data_ids.insert(entry.id.clone()) { fail error("duplicate hook data asset ${entry.id}") }
+                if !routed { result.data.insert(entry.id, entry.file) }
+            } else {
+                if !types.contains(CODE) { fail error("hook code assets require enabled native assets") }
+                if !code_ids.insert(entry.id.clone()) { fail error("duplicate hook code asset ${entry.id}") }
+                if !routed { result.code.push(entry) }
+            }
+        }
+    }
+    let digest = sha(text)
+    if result.outputs.get_view(path) is .Some(old) && old != digest { fail error("hook file changed during preparation") }
+    result.outputs.insert(path.clone(), digest)
+    output
+}
+
+fn stage_data(assets: Assets, stage: str) needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    for key in assets.data.keys_view() {
+        flux.cancel.check()?
+        let src = assets.data.get_view(key) ?? fail error("missing hook data asset $key")
+        let dest = "$stage/$key"
+        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? fail error("invalid hook data destination"))?
+        let _ = std.sys.Fs.copy_file_with(src, dest, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        if (assets.outputs.get_view(src) ?? fail error("missing hook output digest")) != flux.bundle.hash_file(dest)? { fail error("hook output changed during preparation") }
+    }
+}

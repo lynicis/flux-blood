@@ -1,0 +1,19 @@
+namespace flux.evidence
+
+test "evidence hides the entire name when developer defines overlap" {
+    let flags: Vec<str> = ["-DVALUE=ab", "-DOTHER=abc", "-DDEFAULT="]
+    let redacted = std.json.encode(case_name("display abc", flags))
+    assert !redacted.contains("display")
+    assert redacted == "{\"sha256\":\"${std.enc.hex_32(std.crypto.sha256("display abc"))}\"}"
+    assert std.json.encode(case_name("plain", flags)) == "\"plain\""
+}
+
+test "disabled evidence does not retain case details" {
+    provide { std.sys.Host } {
+        let log = Log { file: .None, path: "", start: 0, verbose: false }
+        defer discard(move log)
+        log.select("/app", ["/app/test/a.dart"], [""])
+        log.cache("bundle", "miss")
+        assert log.report.selected.is_empty() && log.report.cache.is_empty()
+    }
+}

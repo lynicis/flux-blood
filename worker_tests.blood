@@ -1,0 +1,37 @@
+namespace flux.worker
+
+test "worker upgrade requires the exact launch token and one valid key" {
+    let request = "GET /nonce HTTP/1.1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    assert handshake(request, "nonce")? == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert (try handshake(request, "wrong")).is_err()
+    assert (try handshake(request.replace("\r\n\r\n", "\r\nSec-WebSocket-Key: bad\r\n\r\n"), "nonce")).is_err()
+}
+
+test "bootstrap handles quoted paths and per-suite configs" {
+    let source = bootstrap("/app/.dart_tool/package_config.json", ["/app/a b.dart", "/app/c.dart"], ["/app/flutter_test_config.dart", ""], true)
+    assert source.contains("file:///app/a%20b.dart")
+    assert source.contains("await config0.testExecutable")
+    assert source.contains("await Future(suite1.main)")
+    assert source.contains("autoUpdateGoldenFiles = true;")
+}
+
+test "disconnect preserves completed cases without counting an unfinished pass" {
+    let state = Run { path: "suite", expanded: false, probe: "", deadline: 0, channels: Set.new(),
+        live: [Live { name: "done", outcome: "passed", done: true }, Live { name: "lost", outcome: "passed" }] }
+    let results = finish(mut state)
+    assert results.passed == 1 && results.failed == 0 && results.skipped == 0
+}
+
+test "a case cannot complete without an outcome or receive events after channel close" {
+    let live = Live { name: "case" }
+    let done = std.json.Cursor.new(r#"{"type":"complete"}"#)
+    let passed = std.json.Cursor.new(r#"{"type":"state-change","status":"complete","result":"success"}"#)
+    provide { std.sys.Host } {
+        assert (try case_event(mut live, .Some(done), "suite")).is_err()
+        case_event(mut live, .Some(passed), "suite")?
+        case_event(mut live, .Some(done), "suite")?
+        case_event(mut live, .None, "suite")?
+        assert live.done && live.outcome == "passed"
+        assert (try case_event(mut live, .Some(done), "suite")).is_err()
+    }
+}

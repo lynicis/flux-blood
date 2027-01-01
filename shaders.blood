@@ -1,0 +1,176 @@
+namespace flux.shaders
+
+const SKSL: str = "--sksl"
+const TARGET: str = "--runtime-stage-vulkan"
+const FORMAT: str = "--iplr"
+const STAGE: str = "--input-type=frag"
+const PROBE: str = "#version 460 core\nlayout(location = 0) out vec4 fragColor;\nvoid main() { fragColor = vec4(1.0); }\n"
+
+struct Compiler { executable: str, library: str }
+struct Attempt { status: std.sys.Exit, diagnostics: str }
+
+fn error(message: str) -> flux.Error { flux.Error { message: message.clone() } }
+
+fn compiler(sdk: flux.probe.Sdk) -> Compiler needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let host = std.path.parent(sdk.tester) ?? fail error("missing host artifacts directory")
+    let suffix = if std.os.target() == .Windows { ".exe" } else { "" }
+    let executable = std.sys.Fs.resolve("$host/impellerc$suffix")?
+    let library = std.sys.Fs.resolve("$host/shader_lib")?
+    if !executable.starts_with("${sdk.root}/") || !library.starts_with("${sdk.root}/") ||
+        std.sys.Fs.stat(executable)?.kind != .File || std.sys.Fs.stat(library)?.kind != .Dir {
+        fail error("shader compiler and include library must be inside the selected SDK")
+    }
+    Compiler { executable, library }
+}
+
+fn check_time(deadline: u64) needs { std.sys.Clock, flux.cancel.Console } fails { flux.Error } {
+    flux.cancel.check()?
+    if std.sys.Clock.now() >= deadline { fail error("impellerc timed out") }
+}
+
+fn identity(tool: Compiler, sdk: flux.probe.Sdk, root: str, deadline: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    hash.update("flux-blood-impellerc-1:$SKSL:$TARGET:$FORMAT:$STAGE:${root.len()}:$root:${tool.library.len()}:${tool.library}")
+    let cache = "${sdk.root}/bin/cache"
+    let bytes = std.bytes.Bytes.with_capacity(65536)
+    for path in [tool.executable.clone(), "$cache/flutter.version.json", "$cache/dart-sdk/version"] {
+        let resolved = std.sys.Fs.resolve(path)?
+        let info = std.sys.Fs.stat(resolved)?
+        if !resolved.starts_with("${sdk.root}/") || info.kind != .File { fail error("invalid SDK shader artifact $path") }
+        hash.update("${resolved.len()}:$resolved:${info.mode}:${info.len}:")
+        let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        while std.sys.Fs.read_some(fd, mut bytes)? != 0 {
+            check_time(deadline)?
+            hash.update(bytes.view_of())
+            bytes.clear()
+        }
+    }
+    check_time(deadline)?
+    std.enc.hex_32(hash.finish())
+}
+
+fn scratch(parent: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, flux.Error } {
+    let nonce = std.sys.Random.bytes(16) ?? fail error("creating shader workspace")
+    let dir = "$parent/impellerc-${std.enc.hex_str(nonce)}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    dir
+}
+
+fn validate_output(output: str, source: str) needs { std.sys.Fs } fails { flux.Error } {
+    let incomplete = "missing or incomplete compiled shader $source"
+    let fd = std.sys.Fs.open(output, .ReadNonBlockNoFollow) ?? fail error(incomplete)
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.bytes.Bytes.with_capacity(8)
+    let count = std.sys.Fs.read_at(fd, 0, 8, mut header) ?? fail error(incomplete)
+    if count != 8 { fail error(incomplete) }
+    if !std.bytes.eq(header.view_of()[4..8], "IPLR") { fail error("invalid compiled shader $source") }
+}
+
+fn run(tool: Compiler, cwd: str, source: str, dir: str, sksl: bool, probe: bool, deadline: u64) -> Attempt
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let parent = std.path.parent(source) ?? fail error("missing shader source directory")
+    let cmd = std.sys.command(tool.executable)
+    cmd.cwd = cwd.clone()
+    if sksl { cmd.args.push(SKSL.clone()) }
+    cmd.args.push(TARGET.clone())
+    cmd.args.push(FORMAT.clone())
+    cmd.args.push("--sl=$dir/shader")
+    cmd.args.push("--spirv=$dir/shader.spirv")
+    cmd.args.push("--depfile=$dir/shader.d")
+    cmd.args.push("--input=$source")
+    cmd.args.push(STAGE.clone())
+    cmd.args.push("--include=$parent")
+    cmd.args.push("--include=${tool.library}")
+    let output: std.sys.Stream = if probe { .Null } else { .File { path: "$dir/diagnostic" } }
+    check_time(deadline)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: output, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+    loop {
+        check_time(deadline)?
+        if child.wait_within(50000000)? is .Some(status) {
+            if probe { return Attempt { status, diagnostics: "" } }
+            let bytes = std.bytes.Bytes.new()
+            std.sys.Fs.read_into("$dir/diagnostic", mut bytes)?
+            return Attempt { status, diagnostics: std.bytes.Bytes.into_str_lossy(move bytes) }
+        }
+    }
+}
+
+fn probe(sdk: flux.probe.Sdk, root: str, refresh: bool, verbose: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    let tool = compiler(sdk)?
+    let id = identity(tool, sdk, root, deadline)?
+    let state = "$root/.dart_tool/flux_test"
+    let record = "$state/shader-probe"
+    let key = std.crypto.sha256("flux-blood-shader-probe-1:$id:$PROBE")
+    if !refresh && (try {
+        let info = std.sys.Fs.stat(record)?
+        info.kind == .File && info.len == 32 && std.bytes.eq(std.sys.Fs.read(record)?, key)
+    } catch { std.sys.IoError { .. } => false }) { return id }
+    std.sys.Fs.make_dir_all("$state/tmp")?
+    for sksl in [true, false] {
+        let dir = scratch("$state/tmp")?
+        defer std.sys.Fs.remove_tree(dir)?
+        let source = "$dir/probe.frag"
+        std.sys.write_text(source, PROBE)?
+        let attempt = run(tool, dir, source, dir, sksl, true, deadline)?
+        if attempt.status == (.Code { code: 0 }) {
+            validate_output("$dir/shader", source)?
+            break
+        }
+        if !sksl { fail error("impellerc rejected the tester shader probe (${attempt.status})") }
+    }
+    if identity(compiler(sdk)?, sdk, root, deadline)? != id { fail error("SDK shader compiler changed during Test Bundle preparation") }
+    try { std.sys.Fs.write_atomic(record, key)? } catch {
+        std.sys.IoError { path, .. } => { if verbose { std.sys.Stdio.eprintln("flux: could not cache Flutter shader probe: $path") } },
+    }
+    id
+}
+
+pub fn admit(sdk: flux.probe.Sdk, root: str, refresh: bool, verbose: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, flux.cancel.Console } fails { flux.Error } {
+    try { probe(sdk, root, refresh, verbose)? } catch {
+        flux.Error { message, code } => fail flux.Error { message, code: if code == 130 { 130 } else { 7 } },
+        std.sys.IoError { path, .. } => fail flux.Error { message: "probing SDK shader compiler: $path", code: 7 },
+    }
+}
+
+pub fn compile(sdk: flux.probe.Sdk, root: str, source: str, output: str, refresh: bool, verbose: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    // Bundle decides per-output reuse; reaching this function always means a fresh compile.
+    let tool = compiler(sdk)?
+    let parent = std.path.parent(output) ?? fail error("missing shader output directory")
+    std.sys.Fs.make_dir_all(parent)?
+    let first = ""
+    let sksl = true
+    loop {
+        let dir = scratch(parent)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let attempt = run(tool, root, source, dir, sksl, false, std.sys.Clock.now() + 60000000000)?
+        if attempt.status != (.Code { code: 0 }) {
+            if sksl { first = attempt.diagnostics; sksl = false; continue }
+            fail error("Shader compilation of $source failed (${attempt.status}):\n${std.text.trim_end_view(attempt.diagnostics)}")
+        }
+        if !sksl {
+            std.sys.Stdio.eprintln("warning: Shader `$source` is incompatible with SkSL. This shader will not load when running with the Skia backend.\nimpellerc failure: ${std.text.trim_end_view(first)}")
+        } else if !std.text.trim_view(attempt.diagnostics).is_empty() {
+            std.sys.Stdio.eprintln("warning: Shader `$source`:\n${std.text.trim_end_view(attempt.diagnostics)}")
+        }
+        let artifact = "$dir/shader"
+        validate_output(artifact, source)?
+        let paths = scan(root, tool.library, source)?
+        let depfile = "$dir/shader.d"
+        if !paths.is_empty() && (std.sys.Fs.exists(depfile) ?? true) {
+            let text = std.sys.Fs.read_text(depfile) ?? ""
+            if std.os.target() == .Windows { text = text.replace("\\", "/") }
+            if !depfile_matches(text, artifact, root, source, paths) { paths.clear() }
+        }
+        std.sys.Fs.rename(artifact, output)?
+        return paths
+    }
+}

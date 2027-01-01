@@ -1,0 +1,625 @@
+namespace flux.resolver
+
+priv struct Requirement {
+    constraint: str
+    parent: Option<u64>
+}
+
+priv struct Group {
+    dep: flux.Dependency
+    edges: Vec<Requirement>
+    selected: Option<(u64, u64)> = .None
+    pool: Option<u64> = .None
+    possible: Vec<u64> = []
+    needs_pin: bool = false
+}
+
+priv struct Trail {
+    groups: Vec<Group> = []
+    names: Map<str, u64> = Map.new<str, u64>()
+    added: Vec<u64> = []
+}
+
+priv struct Candidate {
+    pkg: flux.Package
+    preferred: bool
+}
+
+priv struct Pool {
+    candidates: Vec<Candidate> = []
+}
+
+priv struct Catalog {
+    pools: Vec<Pool> = []
+    keys: Map<str, u64> = Map.new<str, u64>()
+    git: Map<str, (str, str)> = Map.new<str, (str, str)>()
+}
+
+priv struct Options {
+    locked: Map<str, u64>
+    overrides: Map<str, u64>
+    labels: Map<str, str>
+    upgrade: bool
+    unlocked: Set<str>
+    only_locked: bool
+    metadata: str = ""
+}
+
+priv struct Conflict {
+    message: str
+    decisions: Set<u64> = Set.new<u64>()
+}
+
+pub fn solve(project: flux.Project, upgrade: bool, targets: Vec<str>, offline: bool) -> Vec<flux.Package>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error, std.sys.IoError } {
+    solve_seeded(project, upgrade, targets, offline, [])?
+}
+
+pub fn solve_seeded(project: flux.Project, upgrade: bool, targets: Vec<str>, offline: bool, move seed: Vec<flux.Package>) -> Vec<flux.Package>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error, std.sys.IoError } {
+    if offline && !std.sys.Fs.exists(join(project.root, "pubspec.lock"))? {
+        fail flux.Error { message: "no pubspec.lock; run `flux get` without --offline first" }
+    }
+    check_root(project)?
+    if offline { verify_direct_lock(project)? }
+    if offline || (!upgrade && !project.locked.is_empty()) {
+        let cached = try resolve_with(project, false, [], true, [])
+        match move cached {
+            .Ok(packages) => return packages
+            .Err(error) => {
+                if offline { fail error }
+            }
+        }
+    }
+    return resolve_with(project, upgrade, targets, false, seed)?
+}
+
+pub fn check_root(project: flux.Project) needs { std.sys.Fs } fails { flux.Error } {
+    let sdk = project.manifest.sdk
+    if !flux.version.sdk_matches(sdk, project.dart)? {
+        let constraint = flux.version.dart_sdk_bounds(project.dart, [sdk.clone()])?
+        fail flux.Error { message: "this package requires Dart $constraint, but the current SDK is ${project.dart}" }
+    }
+    let flutter = project.manifest.flutter
+    if flutter.is_empty() { return }
+    if flux.version.flutter_matches(flutter, sdk, project.flutter, true)? { return }
+    let constraint = flux.version.flutter_sdk_bounds(sdk, flutter, [])?
+    let shown = if constraint.is_empty() { "any" } else { constraint }
+    if project.flutter.is_empty() {
+        if !project.sdk.is_empty() && !flux.project.sdk_dir(project.sdk, "").is_empty() { return }
+        fail flux.Error { message: "this package requires Flutter $shown, but no Flutter SDK was found" }
+    }
+    fail flux.Error { message: "this package requires Flutter $shown, but the current SDK is ${project.flutter}" }
+}
+
+priv fn options(project: flux.Project, upgrade: bool, targets: Vec<str>, only_locked: bool) -> Options fails { flux.Error } {
+    let locked = Map.new<str, u64>()
+    for i in 0..project.locked.len() {
+        locked.insert(project.locked[i].dep.name.clone(), i)
+    }
+    let unlocked = Set.new<str>()
+    if upgrade {
+        for name in targets {
+            if !locked.contains(name) { fail flux.Error { message: "`$name` is not in pubspec.lock" } }
+            unlocked.insert(name.clone())
+        }
+    }
+    let labels = Map.new<str, str>()
+    for dep in project.manifest.deps {
+        if labels.contains(dep.name) {
+            fail flux.Error { message: "`${dep.name}` cannot appear in both `dependencies` and `dev_dependencies`" }
+        }
+        labels.insert(dep.name.clone(), if dep.dev { "direct dev" } else { "direct main" })
+    }
+    let overrides = Map.new<str, u64>()
+    for i in 0..project.manifest.overrides.len() {
+        let name = project.manifest.overrides[i].name
+        overrides.insert(name.clone(), i)
+        labels.insert(name.clone(), "direct overridden")
+    }
+    return Options { locked, overrides, labels, upgrade, unlocked, only_locked }
+}
+
+pub fn verify_direct_lock(project: flux.Project) needs { std.sys.Fs } fails { flux.Error } {
+    let opts = options(project, false, [], true)?
+    for requested in project.manifest.deps {
+        let dep = normalized(effective_dep(project, opts, requested))
+        verified_lock(project, opts, dep)?
+    }
+}
+
+priv fn effective_dep(project: flux.Project, opts: Options, requested: flux.Dependency) -> view flux.Dependency from { project, requested } {
+    if opts.overrides.lookup(requested.name) is .Some(i) { return project.manifest.overrides[i] }
+    return requested
+}
+
+priv fn resolve_with(project: flux.Project, upgrade: bool, targets: Vec<str>, only_locked: bool, seed: Vec<flux.Package>) -> Vec<flux.Package>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error } {
+    let opts = options(project, upgrade, targets, only_locked)?
+    if !only_locked { opts.metadata = flux.project.metadata_cache() }
+    let catalog = Catalog {}
+    for pkg in seed {
+        let dep = normalized(pkg.dep)
+        let i = pool_index(mut catalog, source_key(dep))
+        let .Some(candidate) = prepare(project, opts, dep, pkg.clone())? else { continue }
+        catalog.pools[i].candidates.push(candidate)
+    }
+    for pool in mut catalog.pools { order(mut pool.candidates)? }
+    let trail = Trail {}
+    for dep in project.manifest.deps {
+        if (add(mut trail, catalog, project, opts, dep, .None)?) is .Some(conflict) {
+            fail flux.Error { message: conflict.message.clone() }
+        }
+    }
+    if (search(mut trail, mut catalog, project, opts, 0)?) is .Some(conflict) {
+        if only_locked {
+            fail flux.Error { message: "pubspec.lock is out of date; run `flux get` online\n${conflict.message}" }
+        }
+        if upgrade {
+            for pkg in project.locked {
+                if pkg.dep.source == "hosted" {
+                    fail flux.Error { message: "failed to resolve an upgrade without downgrading locked hosted packages:\n${conflict.message}\nIf a downgrade is required, run `flux get`." }
+                }
+            }
+        }
+        fail flux.Error { message: "failed to resolve dependencies:\n${conflict.message}" }
+    }
+    if only_locked && trail.groups.len() != project.locked.len() {
+        fail flux.Error { message: "pubspec.lock is out of date; run `flux get` online" }
+    }
+    let result = Vec.with_capacity<flux.Package>(trail.groups.len())
+    for group in trail.groups {
+        if group.selected is .Some(ids) {
+            let pkg = catalog.pools[ids.0].candidates[ids.1].pkg.clone()
+            pkg.dep = group.dep.clone()
+            pkg.label = opts.labels.lookup(group.dep.name) ?? "transitive"
+            result.push(pkg)
+        }
+    }
+    result.sort_by { a, b => a.dep.name.cmp(b.dep.name) }
+    return result
+}
+
+priv fn join(base: str, child: str) -> str {
+    return std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn hosted_url(url: str) -> view str from { url } {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return "https://pub.dev" }
+    return url[0..end]
+}
+
+priv fn normalized(dep: flux.Dependency) -> flux.Dependency needs { std.sys.Fs } {
+    let normalized = dep.clone()
+    if dep.source == "hosted" {
+        normalized.url = hosted_url(dep.url).to_owned()
+    } else if dep.source == "path" {
+        normalized.path = std.sys.Fs.resolve(dep.path) ?? std.path.normalize_in(std.path.host_flavor(), dep.path)
+    }
+    return normalized
+}
+
+priv fn git_path(dep: flux.Dependency) -> view str from { dep } {
+    if dep.path.is_empty() { return "." }
+    return dep.path[0..]
+}
+
+priv fn source_key(dep: flux.Dependency) -> str {
+    let key = "${dep.name.len()}:${dep.name}${dep.source}:"
+    match dep.source {
+        "hosted" | "sdk" => key.push(dep.url)
+        "path" => key.push(dep.path)
+        "git" => {
+            key.push("${dep.url.len()}:${dep.url}${dep.git_ref.len()}:${dep.git_ref}")
+            key.push(git_path(dep))
+        }
+        _ => ()
+    }
+    return key
+}
+
+priv fn source_description(dep: flux.Dependency) -> str {
+    match dep.source {
+        "hosted" | "git" => {
+            let url = std.url.parse(dep.url) ?? return dep.source.clone()
+            if url.host.is_empty() { return dep.source.clone() }
+            let port = if url.port is .Some(number) { ":$number" } else { "" }
+            "${dep.source} ${url.scheme}://${url.host}$port"
+        }
+        "sdk" => "sdk ${dep.url}"
+        "path" => "path ${dep.path}"
+        _ => dep.source.clone()
+    }
+}
+
+priv fn same_source(a: flux.Dependency, b: flux.Dependency) -> bool {
+    if a.source != b.source { return false }
+    match a.source {
+        "hosted" | "sdk" => a.url == b.url
+        "path" => a.path == b.path
+        "git" => a.url == b.url && a.git_ref == b.git_ref && git_path(a) == git_path(b)
+        _ => false
+    }
+}
+
+priv fn pool_index(mut catalog: Catalog, move key: str) -> u64 {
+    if catalog.keys.lookup(key) is .Some(index) { return index }
+    let index = catalog.pools.len()
+    catalog.keys.insert(key, index)
+    catalog.pools.push(Pool {})
+    return index
+}
+
+priv fn prepare(project: flux.Project, opts: Options, dep: flux.Dependency, move pkg: flux.Package) -> Option<Candidate> fails { flux.Error } {
+    if !flux.version.sdk_matches(pkg.manifest.sdk, project.dart)? ||
+        !flux.version.flutter_matches(pkg.manifest.flutter, pkg.manifest.sdk, project.flutter, false)? { return .None }
+    let preferred = false
+    if opts.locked.lookup(dep.name) is .Some(i) {
+        let locked = project.locked[i]
+        let cmp = flux.version.compare(pkg.manifest.version, locked.manifest.version)?
+        let unlock = opts.upgrade && (opts.unlocked.len() == 0 || opts.unlocked.contains(dep.name))
+        preferred = !unlock && cmp == 0
+        if opts.upgrade && dep.source == "hosted" && locked.dep.source == "hosted" &&
+            cmp < 0 && dep.url == hosted_url(locked.dep.url) { return .None }
+    }
+    return .Some(Candidate { pkg, preferred })
+}
+
+priv fn prerelease(version: str) -> bool {
+    let dash = version.find("-") ?? version.len()
+    let plus = version.find("+") ?? version.len()
+    return dash < plus
+}
+
+priv fn order(mut candidates: Vec<Candidate>) fails { flux.Error } {
+    candidates.sort_by { a, b =>
+        if a.preferred != b.preferred { return if a.preferred { .Less } else { .Greater } }
+        if !a.preferred && a.pkg.retracted != b.pkg.retracted {
+            return if a.pkg.retracted { .Greater } else { .Less }
+        }
+        let pa = prerelease(a.pkg.manifest.version)
+        let pb = prerelease(b.pkg.manifest.version)
+        if pa != pb { return if pa { .Greater } else { .Less } }
+        let cmp = flux.version.compare(a.pkg.manifest.version, b.pkg.manifest.version)?
+        return if cmp > 0 { .Less } else if cmp < 0 { .Greater } else { .Equal }
+    }?
+}
+
+priv fn read_package(dep: flux.Dependency, dir: str) -> flux.Package needs { std.sys.Fs }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let path = join(dir, "pubspec.yaml")
+    let manifest = flux.project.parse(std.sys.Fs.read_text(path)?, if dep.source == "hosted" { "" } else { dir.clone() })?
+    if manifest.name != dep.name {
+        fail flux.Error { message: "`${dep.name}` resolves to $path which declares the name `${manifest.name}`" }
+    }
+    return flux.Package { dep: dep.clone(), manifest, dir: dir.clone() }
+}
+
+priv fn sdk_package(project: flux.Project, dep: flux.Dependency) -> flux.Package needs { std.sys.Fs }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    if dep.url != "flutter" { fail flux.Error { message: "`${dep.name}` requires the unsupported SDK `${dep.url}`" } }
+    let dir = flux.project.sdk_dir(project.sdk, dep.name)
+    if dir.is_empty() { fail flux.Error { message: "`${dep.name}` requires the flutter SDK, but it was not found" } }
+    return read_package(dep, dir)?
+}
+
+priv fn is_commit_hash(hash: str) -> bool {
+    if hash.len() != 40 { return false }
+    let bytes: [u8] = hash
+    for ch in bytes { if !std.text.is_ascii_hexdigit(ch) { return false } }
+    return true
+}
+
+priv fn git_locked_dir(cache: str, locked: flux.Package) -> str needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let hash = locked.resolved_ref
+    let name = locked.dep.name
+    if !is_commit_hash(hash) { fail flux.Error { message: "invalid git resolved-ref `$hash` for `$name`" } }
+    let checkout = join(join(cache, "git"), "$name-$hash")
+    let sub = git_path(locked.dep)
+    if sub == "." { return checkout }
+    let root = std.sys.Fs.resolve(checkout)?
+    let dir = std.sys.Fs.resolve(join(root, sub.to_owned()))?
+    let rel = std.path.relative_in(std.path.host_flavor(), root, dir)
+    if rel == ".." || rel.starts_with("../") || rel.starts_with("..\\") || std.path.OsPath.from_str(rel).is_absolute() {
+        fail flux.Error { message: "git dependency path `$sub` escapes its checkout for `$name`" }
+    }
+    return dir
+}
+
+priv fn verified_lock(project: flux.Project, opts: Options, dep: flux.Dependency) -> u64 needs { std.sys.Fs } fails { flux.Error } {
+    let name = dep.name
+    let .Some(i) = opts.locked.lookup(name) else {
+        fail flux.Error { message: "`$name` is not in pubspec.lock; run `flux get` online" }
+    }
+    let locked = project.locked[i]
+    let label = opts.labels.lookup(name) ?? "transitive"
+    if !same_source(dep, normalized(locked.dep)) || label != locked.label ||
+        !flux.version.matches(dep.constraint, locked.manifest.version)? {
+        fail flux.Error { message: "pubspec.lock is out of date for `$name`; run `flux get` online" }
+    }
+    return i
+}
+
+priv fn from_lock(project: flux.Project, opts: Options, dep: flux.Dependency) -> flux.Package needs { std.sys.Fs }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let name = dep.name
+    let i = verified_lock(project, opts, dep)?
+    let locked = project.locked[i]
+    let pkg = match dep.source {
+        "hosted" => {
+            let path = flux.project.cache_dir(project.cache, name, locked.manifest.version, dep.url)
+            if !std.sys.Fs.exists(join(path, "pubspec.yaml"))? {
+                fail flux.Error { message: "`$name ${locked.manifest.version}` is not in the pub cache; run `flux get` online" }
+            }
+            read_package(dep, path)?
+        }
+        "path" => read_package(dep, dep.path)?
+        "sdk" => sdk_package(project, dep)?
+        "git" => read_package(dep, git_locked_dir(project.cache, locked)?)?
+        _ => fail flux.Error { message: "unsupported lock source `${dep.source}` for `$name`" }
+    }
+    if flux.version.compare(pkg.manifest.version, locked.manifest.version)? != 0 {
+        fail flux.Error { message: "pubspec.lock is out of date for `$name`; run `flux get` online" }
+    }
+    pkg.sha256 = locked.sha256.clone()
+    pkg.archive = locked.archive.clone()
+    pkg.resolved_ref = locked.resolved_ref.clone()
+    return pkg
+}
+
+priv fn git_request(project: flux.Project, opts: Options, dep: flux.Dependency) -> flux.Dependency {
+    let requested = dep.clone()
+    let unlock = opts.upgrade && (opts.unlocked.len() == 0 || opts.unlocked.contains(dep.name))
+    if !unlock && opts.locked.lookup(dep.name) is .Some(i) {
+        let locked = project.locked[i]
+        if same_source(dep, locked.dep) && is_commit_hash(locked.resolved_ref) {
+            requested.git_ref = locked.resolved_ref.clone()
+        }
+    }
+    requested
+}
+
+priv fn release_packages(project: flux.Project, opts: Options, dep: flux.Dependency) -> Vec<flux.Package>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, flux.registry.Transport }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    if opts.only_locked { return [from_lock(project, opts, dep)?] }
+    match dep.source {
+        "hosted" => flux.registry.releases(dep, project.cache, opts.metadata)?
+        "path" => [read_package(dep, dep.path)?]
+        "sdk" => [sdk_package(project, dep)?]
+        _ => fail flux.Error { message: "unsupported source `${dep.source}` for `${dep.name}`" }
+    }
+}
+
+priv fn load_pool(project: flux.Project, opts: Options, dep: flux.Dependency) -> Pool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, flux.registry.Transport }
+    fails { flux.Error } {
+    let pool = Pool {}
+    let packages = try { release_packages(project, opts, dep)? } catch {
+        flux.Error { message, .. } => {
+            if opts.only_locked { fail flux.Error { message } }
+            fail flux.Error { message: "failed to choose a version for `${dep.name}`: $message" }
+        }
+        std.sys.IoError { kind, path } => fail flux.Error { message: "could not read `${dep.name}`: $path (${kind.message()})" }
+        std.Malformed { .. } => fail flux.Error { message: "invalid UTF-8 in metadata for `${dep.name}`" }
+    }
+    for pkg in move packages {
+        let .Some(candidate) = prepare(project, opts, dep, move pkg)? else { continue }
+        pool.candidates.push(candidate)
+    }
+    order(mut pool.candidates)?
+    pool
+}
+
+// Resolve a moving Git reference once per solve, including packages in sibling subdirectories.
+priv fn git_pool(mut catalog: Catalog, project: flux.Project, opts: Options, dep: flux.Dependency)
+    needs { std.sys.Fs, std.sys.Process } fails { flux.Error } {
+    let requested = git_request(project, opts, dep)
+    let key = "${requested.url.len()}:${requested.url}${requested.git_ref}"
+    let pkg = try {
+        if catalog.git.get_view(key) is .Some(previous) {
+            flux.registry.git_alias(requested, project.cache, previous.0, previous.1)?
+        } else {
+            let first = flux.registry.git(requested, project.cache)?
+            catalog.git.insert(key, (dep.name.clone(), first.resolved_ref.clone()))
+            first
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail flux.Error { message: "could not check out `${dep.name}`: ${kind.message()}" }
+        std.Malformed { .. } => fail flux.Error { message: "invalid UTF-8 in metadata for `${dep.name}`" }
+        _ => ?
+    }
+    let index = pool_index(mut catalog, source_key(dep))
+    let .Some(candidate) = prepare(project, opts, dep, pkg)? else { return }
+    catalog.pools[index].candidates.push(candidate)
+}
+
+priv fn prefetch(trail: Trail, mut catalog: Catalog, project: flux.Project, opts: Options, start: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error } {
+    let pending = Vec.new<u64>()
+    for i in start..trail.groups.len() {
+        let dep = trail.groups[i].dep
+        if catalog.keys.contains(source_key(dep)) { continue }
+        if !opts.only_locked && dep.source == "git" { git_pool(mut catalog, project, opts, dep)? }
+        else { pending.push(i) }
+    }
+    for i in 0..pending.len() {
+        catalog.keys.insert(source_key(trail.groups[pending[i]].dep), catalog.pools.len() + i)
+    }
+    if pending.is_empty() { return }
+    let results = std.tasks.for_n_bounded(pending.len(), 16) { i =>
+        try load_pool(project, opts, trail.groups[pending[i]].dep)
+    }
+    for result in move results { catalog.pools.push(result?) }
+}
+
+priv fn note(mut conflict: Conflict, parent: Option<u64>) {
+    if parent is .Some(i) { let _ = conflict.decisions.insert(i) }
+}
+
+priv fn group_conflict(group: Group, message: str) -> Conflict {
+    let conflict = Conflict { message: message.clone() }
+    for edge in group.edges { note(mut conflict, edge.parent) }
+    return conflict
+}
+
+priv fn add(mut trail: Trail, catalog: Catalog, project: flux.Project, opts: Options, requested: flux.Dependency, parent: Option<u64>) -> Option<Conflict>
+    needs { std.sys.Fs } fails { flux.Error } {
+    let name = requested.name
+    let effective = effective_dep(project, opts, requested)
+    if effective.source == "path" && !std.path.OsPath.from_str(effective.path).is_absolute() {
+        let conflict = Conflict { message: "`${effective.path}` is a path dependency of a hosted package, which pub does not allow" }
+        note(mut conflict, parent)
+        return .Some(conflict)
+    }
+    let dep = normalized(effective)
+    let edge = Requirement { constraint: dep.constraint.clone(), parent }
+    if trail.names.lookup(name) is .Some(i) {
+        let existing = trail.groups[i]
+        if !same_source(dep, existing.dep) {
+            let conflict = Conflict { message: "`$name` is required from conflicting sources: ${source_description(existing.dep)} and ${source_description(dep)}" }
+            note(mut conflict, existing.edges[0].parent)
+            note(mut conflict, parent)
+            return .Some(conflict)
+        }
+        if existing.selected is .Some(ids) {
+            let version = catalog.pools[ids.0].candidates[ids.1].pkg.manifest.version
+            if !flux.version.matches(edge.constraint, version)? {
+                let conflict = Conflict { message: "`$name $version` does not satisfy `${edge.constraint}`" }
+                conflict.decisions.insert(i)
+                note(mut conflict, parent)
+                return .Some(conflict)
+            }
+        }
+        trail.groups[i].edges.push(edge)
+        if trail.groups[i].selected.is_none() { trail.groups[i].pool = .None }
+        trail.added.push(i)
+    } else {
+        let i = trail.groups.len()
+        trail.groups.push(Group { dep, edges: [edge] })
+        trail.names.insert(name.clone(), i)
+        trail.added.push(i)
+    }
+    return .None
+}
+
+priv fn allowed(candidate: Candidate, edges: Vec<Requirement>) -> bool fails { flux.Error } {
+    let version = candidate.pkg.manifest.version
+    for edge in edges { if !flux.version.matches(edge.constraint, version)? { return false } }
+    return true
+}
+
+priv fn pinned(candidate: Candidate, edges: Vec<Requirement>) -> bool fails { flux.Error } {
+    if !candidate.pkg.retracted || candidate.preferred { return true }
+    let constraints = Vec.with_capacity<str>(edges.len())
+    for edge in edges { constraints.push(edge.constraint.clone()) }
+    flux.version.singleton_matches(constraints, candidate.pkg.manifest.version)?
+}
+
+priv fn rewind(mut trail: Trail, to: u64) {
+    while trail.added.len() > to {
+        let end = trail.added.len() - 1
+        let i = trail.added[end]
+        trail.added.truncate(end)
+        let edges = trail.groups[i].edges.len() - 1
+        trail.groups[i].edges.truncate(edges)
+        if trail.groups[i].selected.is_none() { trail.groups[i].pool = .None }
+        if edges == 0 {
+            trail.names.remove(trail.groups[i].dep.name)
+            trail.groups.truncate(i)
+        }
+    }
+}
+
+priv fn refresh(mut group: Group, catalog: Catalog) -> u64 fails { flux.Error } {
+    if group.pool is .Some(index) { return index }
+    let index = catalog.keys.lookup(source_key(group.dep)) ?? fail flux.Error { message: "missing package source for `${group.dep.name}`" }
+    let candidates = catalog.pools[index].candidates
+    group.possible.clear()
+    group.needs_pin = false
+    for j in 0..candidates.len() {
+        if !allowed(candidates[j], group.edges)? { continue }
+        if pinned(candidates[j], group.edges)? { group.possible.push(j) }
+        else { group.needs_pin = true }
+    }
+    group.pool = .Some(index)
+    return index
+}
+
+priv fn search(mut trail: Trail, mut catalog: Catalog, project: flux.Project, opts: Options, start: u64) -> Option<Conflict>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error } {
+    prefetch(trail, mut catalog, project, opts, start)?
+    let choice: Option<(u64, u64)> = .None
+    let best = std.u64.MAX
+    let blocked: Option<u64> = .None
+    for i in 0..trail.groups.len() {
+        if trail.groups[i].selected.is_some() { continue }
+        let idx = refresh(mut trail.groups[i], catalog)?
+        let group = trail.groups[i]
+        let count = group.possible.len()
+        if count == 0 {
+            if group.needs_pin { blocked = .Some(i); continue }
+            let constraints: Vec<str> = []
+            for edge in group.edges { constraints.push(edge.constraint.clone()) }
+            let message = "no available version of `${group.dep.name}` satisfies ${std.text.join(constraints, " and ")} and the active SDK"
+            return .Some(group_conflict(group, message))
+        }
+        if count < best {
+            best = count
+            choice = .Some((i, idx))
+        }
+    }
+    if blocked is .Some(at) {
+        // Only a package introducing a tighter edge can make a retraction selectable.
+        let target = trail.groups[at]
+        let conflict = group_conflict(target, "`${target.dep.name}` is retracted and is not pinned")
+        choice = .None
+        for i in 0..trail.groups.len() {
+            let group = trail.groups[i]
+            let .Some(pool) = group.pool else { continue }
+            for j in group.possible {
+                for edge in catalog.pools[pool].candidates[j].pkg.manifest.deps {
+                    if edge.dev || edge.name != target.dep.name { continue }
+                    if group.selected.is_some() { let _ = conflict.decisions.insert(i) }
+                    else { choice = .Some((i, pool)) }
+                }
+            }
+            if choice.is_some() { break }
+        }
+        if choice.is_none() { return .Some(conflict) }
+    }
+    let .Some(pick) = choice else { return .None }
+    let i = pick.0
+    let pool = pick.1
+    let mark = trail.added.len()
+    let known = trail.groups.len()
+    let combined = group_conflict(trail.groups[i], "")
+    for at in 0..trail.groups[i].possible.len() {
+        let j = trail.groups[i].possible[at]
+        trail.groups[i].selected = .Some((pool, j))
+        let failure: Option<Conflict> = .None
+        for dep in catalog.pools[pool].candidates[j].pkg.manifest.deps {
+            if dep.dev { continue }
+            failure = add(mut trail, catalog, project, opts, dep, .Some(i))?
+            if failure.is_some() { break }
+        }
+        if failure.is_none() { failure = search(mut trail, mut catalog, project, opts, known)? }
+        let .Some(conflict) = move failure else { return .None }
+        rewind(mut trail, mark)
+        trail.groups[i].selected = .None
+        // If this choice did not contribute to the conflict, varying it cannot help.
+        if !conflict.decisions.contains(i) { return .Some(conflict) }
+        for decision in conflict.decisions.items_view() {
+            if decision != i { combined.decisions.insert(decision) }
+        }
+        combined.message = conflict.message.clone()
+    }
+    return .Some(combined)
+}

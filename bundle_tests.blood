@@ -1,0 +1,32 @@
+namespace flux.bundle
+
+test "asset paths normalize safely and reject escapes" {
+    assert escaped_path("assets/./icons/a b.png", false)? == "assets/icons/a%20b.png"
+    assert escaped_path("./", false)? == "./"
+    assert (try escaped_path("../outside.png", false)).is_err()
+    assert (try escaped_path("q?.png", false)).is_err()
+    assert (try escaped_path("a%2Fb.png", false)).is_err()
+}
+
+test "variant scale parses the final decimal separator" {
+    assert scale("2.0x") == .Some(2.0)
+    assert scale("asset.2.5x") == .Some(2.5)
+    assert scale("1x") == .Some(1.0)
+    assert scale("x") == .None
+    assert scale("2.0x-extra") == .None
+}
+
+test "empty AssetManifest uses the Flutter standard map encoding" {
+    let variants = Map.new<str, Vec<str>>()
+    let encoded = encode_manifest(variants)?
+    assert encoded.len() == 2
+    assert encoded[0] == 13u8 && encoded[1] == 0u8
+}
+test "font manifests retain Flutter family and face metadata" {
+    let faces = Vec.new<Face>()
+    faces.push(Face { weight: .Some(500i64), style: .Some("italic"), asset: "fonts/Example.otf" })
+    let families = Vec.new<Family>()
+    families.push(Family { family: "Example", fonts: faces })
+    assert font_manifest(families) == r#"[{"family":"Example","fonts":[{"weight":500,"style":"italic","asset":"fonts/Example.otf"}]}]"#
+    assert font_config_text("/sdk&<") .contains("/sdk&amp;&lt;")
+}

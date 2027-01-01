@@ -1,0 +1,418 @@
+namespace flux.flutter
+
+// Admits a Flutter test request to the direct engine: discovers suites and
+// configurations, applies manifest defaults, and turns unsupported choices into
+// eligibility errors (code 7) so the dispatcher can delegate to Flutter.
+pub struct Direct {
+    sdk: flux.probe.Sdk,
+    root: str,
+    suites: Vec<str>,
+    configs: Vec<str>,
+    packages: str,
+    app: str,
+    flavor: str,
+    defines: Vec<str>,
+    filters: str,
+    expanded: bool,
+    workers: u64,
+    update_goldens: bool,
+}
+
+fn eligibility(message: str) -> flux.Error { flux.Error { message: message.clone(), code: 7 } }
+
+fn io_detail(context: str, kind: std.sys.IoKind) -> str {
+    let detail = match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        .Other { code } => "os error $code",
+        _ => "I/O error",
+    }
+    "$context: $detail"
+}
+
+fn within(path: str, base: str) -> bool { path == base || path.starts_with("$base/") }
+
+fn present(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    flux.project.file_stat(path).is_some()
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    stat.kind == .Dir
+}
+
+// Rust `commands::test` routes to Flutter when any reachable manifest declares
+// Flutter, or when the lockfile already resolved Flutter packages.
+pub fn detect(root: str) -> bool needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    if requires_flutter(root)? { return true }
+    if !is_file("$root/pubspec.lock") { return false }
+    let .Some(doc) = read_manifest("$root/pubspec.lock", false)? else { return false }
+    let packages = flux.project.lock_packages(root, "", "", doc) ?? return false
+    let .Some(node) = doc.root_id() else { return false }
+    if doc.get(node, "sdks") is .Some(sdks) {
+        let cursor = doc.first_child(sdks)
+        while cursor is .Some(key) {
+            let .Some(entry) = doc.next_child(sdks, key) else { break }
+            cursor = doc.next_child(sdks, entry)
+            if doc.as_str(key) is .Some("flutter") && doc.as_str(entry) is .Some(_) { return true }
+        }
+    }
+    for pkg in packages {
+        if pkg.dep.source == "sdk" && pkg.dep.url == "flutter" { return true }
+    }
+    false
+}
+
+struct Override { sdk: str = "", path: str = "" }
+
+fn read_manifest(path: str, hard: bool) -> Option<yaml.Doc> needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !hard { return .None }
+            fail flux.Error { message: io_detail("reading $path", kind) }
+        },
+        std.Malformed { .. } => {
+            if !hard { return .None }
+            fail flux.Error { message: "reading $path: stream did not contain valid UTF-8" }
+        },
+    }
+    let doc = try { yaml.parse(text)? } catch {
+        e => {
+            if !hard { return .None }
+            fail flux.Error { message: "parsing $path: ${e.msg} at line ${e.line} column ${e.col}" }
+        },
+    }
+    .Some(doc)
+}
+
+fn section_needs_flutter(doc: yaml.Doc, node: Option<yaml.NodeId>, section: str, dir: str, root: str,
+    overrides: Map<str, Override>, mut pending: Vec<str>, mut seen: Set<str>) -> bool
+    needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let .Some(n) = node else { return false }
+    let .Some(deps) = doc.get(n, section) else { return false }
+    if doc.kind(deps) != .Map { return false }
+    let cursor = doc.first_child(deps)
+    while cursor is .Some(key) {
+        let .Some(declared) = doc.next_child(deps, key) else { break }
+        cursor = doc.next_child(deps, declared)
+        let name = doc.as_str(key)
+        let sdk = ""
+        let path = ""
+        let base = dir
+        if name is .Some(nm) && overrides.get_view(nm) is .Some(entry) {
+            sdk = entry.sdk.clone()
+            path = entry.path.clone()
+            base = root
+        } else {
+            if doc.get(declared, "sdk") is .Some(value) { sdk = doc.as_str(value) ?? "" }
+            if doc.get(declared, "path") is .Some(value) { path = doc.as_str(value) ?? "" }
+        }
+        if sdk == "flutter" { return true }
+        if section != "dependency_overrides" && !path.is_empty() {
+            let target: Option<str> = try std.sys.Fs.resolve(std.path.join(base, path))
+            if target is .Some(dir_target) {
+                if seen.insert(dir_target.clone()) { pending.push(dir_target.clone()) }
+            }
+        }
+    }
+    false
+}
+
+fn requires_flutter(root: str) -> bool needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let seen = Set.new<str>()
+    let _ = seen.insert(std.sys.Fs.resolve(root)?)
+    let overrides = Map.new<str, Override>()
+    let pending = Vec.new<str>()
+    let .Some(doc) = read_manifest("$root/pubspec.yaml", true)? else { return false }
+    let node = doc.root_id()
+    if node is .Some(n) {
+        if doc.get(n, "flutter") is .Some(_) { return true }
+        if doc.get(n, "environment") is .Some(env) {
+            if doc.get(env, "flutter") is .Some(_) { return true }
+        }
+        if doc.get(n, "dependency_overrides") is .Some(section) && doc.kind(section) == .Map {
+            let cursor = doc.first_child(section)
+            while cursor is .Some(key) {
+                let .Some(entry) = doc.next_child(section, key) else { break }
+                cursor = doc.next_child(section, entry)
+                if doc.as_str(key) is .Some(name) {
+                    let sdk = if doc.get(entry, "sdk") is .Some(value) { doc.as_str(value) ?? "" } else { "" }
+                    let path = if doc.get(entry, "path") is .Some(value) { doc.as_str(value) ?? "" } else { "" }
+                    overrides.insert(name.clone(), Override { sdk: sdk.clone(), path: path.clone() })
+                }
+            }
+        }
+        for section in ["dependencies", "dev_dependencies", "dependency_overrides"] {
+            if section_needs_flutter(doc, node, section, root, root, overrides, mut pending, mut seen)? { return true }
+        }
+    }
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? break
+        let .Some(dep_doc) = read_manifest("$dir/pubspec.yaml", false)? else { continue }
+        let dep_node = dep_doc.root_id()
+        if dep_node is .Some(n) {
+            // Only the environment constraint marks a dependency as needing the SDK;
+            // a plugin's `flutter:` section does not.
+            if dep_doc.get(n, "environment") is .Some(env) {
+                if dep_doc.get(env, "flutter") is .Some(_) { return true }
+            }
+            if section_needs_flutter(dep_doc, dep_node, "dependencies", dir, root, overrides, mut pending, mut seen)? { return true }
+        }
+    }
+    false
+}
+
+fn line_end(source: str, from: u64) -> u64 {
+    let cr: Option<u64> = try source.find_from("\r", from)
+    let lf: Option<u64> = try source.find_from("\n", from)
+    if cr is .Some(a) {
+        if lf is .Some(b) {
+            if a < b { return a }
+            return b
+        }
+        return a
+    }
+    lf ?? source.len()
+}
+
+fn skip_space(source: str, from: u64) -> u64 {
+    let at = from
+    while at < source.len() {
+        let scalar = std.text.decode_char(source, at)
+        if !std.text.is_whitespace(scalar.c) { break }
+        at += scalar.len
+    }
+    at
+}
+
+fn block_delimiter(source: str, from: u64) -> Option<u64> {
+    let open: Option<u64> = try source.find_from("/*", from)
+    let close: Option<u64> = try source.find_from("*/", from)
+    if open is .Some(a) {
+        if close is .Some(b) {
+            if a < b { return .Some(a) }
+            return .Some(b)
+        }
+        return .Some(a)
+    }
+    close
+}
+
+// package:test reads suite metadata from the first directive; a leading
+// annotation there must not be silently dropped by the direct engine.
+pub fn has_leading_annotation(source: str) -> bool {
+    let at = if source.len() >= 3 && source.byte(0) == 239u8 && source.byte(1) == 187u8 && source.byte(2) == 191u8 { 3u64 } else { 0u64 }
+    if source[at..source.len()].starts_with("#!") { at = line_end(source, at) }
+    loop {
+        let clean = skip_space(source, at)
+        let rest = source[clean..source.len()]
+        if rest.starts_with("//") { at = line_end(source, clean) }
+        else if rest.starts_with("/*") {
+            let scan = clean + 2
+            let depth = 1u64
+            while depth != 0 {
+                let end = block_delimiter(source, scan) ?? return false
+                if source.byte(end) == 47u8 { depth += 1 } else { depth -= 1 }
+                scan = end + 2
+            }
+            at = scan
+        }
+        else { return rest.starts_with("@") }
+    }
+}
+
+fn discover(root: str, target: str, mut suites: Set<str>) needs { std.sys.Fs } fails { flux.Error } {
+    let expected = std.path.normalize(target)
+    let canonical = try { std.sys.Fs.resolve(expected)? } catch { std.sys.IoError { .. } => fail eligibility("Test Suite target is unavailable") }
+    let integration = "$root/integration_test"
+    if !within(canonical, root) || within(canonical, integration) { fail eligibility("Test Suite target requires Flutter") }
+    if canonical != expected { fail eligibility("linked Test Suite target requires Flutter") }
+    let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(canonical))?.kind } catch { std.sys.IoError { .. } => fail eligibility("Test Suite target is unavailable") }
+    let pending = Vec.new<str>()
+    if kind == .Dir {
+        pending.push(canonical.clone())
+    } else {
+        if kind != .File || !canonical.ends_with(".dart") { fail eligibility("explicit Test Suite target requires Flutter") }
+        let _ = suites.insert(canonical)
+    }
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? break
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail eligibility("Test Suite directory is unavailable") }
+        for entry in entries {
+            let path = "$dir/${entry.name}"
+            if entry.kind == .Dir { pending.push(path) }
+            else {
+                if !entry.name.ends_with("_test.dart") || entry.name.starts_with("._") { continue }
+                if entry.kind == .Symlink || within(path, integration) { fail eligibility("linked or integration Test Suite requires Flutter") }
+                if entry.kind == .File { let _ = suites.insert(path) }
+            }
+        }
+    }
+}
+
+pub fn suite_configuration(root: str, path: str) -> str needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let config = ""
+    let find = true
+    let dir = path.clone()
+    loop {
+        // Rust starts at the suite's parent and stops above the project root.
+        let d = try { std.path.parent(dir)? } catch { std.NotFound { .. } => break }
+        if !within(d, root) { break }
+        if present("$d/dart_test.yaml") { fail eligibility("dart_test.yaml requires Flutter") }
+        if find {
+            let candidate = "$d/flutter_test_config.dart"
+            if is_file(candidate) { config = candidate }
+            find = config.is_empty() && !is_file("$d/pubspec.yaml")
+        }
+        dir = d
+    }
+    let source = try { std.sys.Fs.read_text(path)? } catch { _ => fail eligibility("reading Test Suite metadata") }
+    if has_leading_annotation(source) { fail eligibility("Test Suite library annotations require Flutter") }
+    config
+}
+
+fn l10n_check(options: Option<yaml.Doc>, key: str) fails { flux.Error } {
+    let .Some(doc) = options else { return }
+    let .Some(root) = doc.root_id() else { return }
+    let .Some(node) = doc.get(root, key) else { return }
+    if !doc.is_null(node) {
+        let _ = doc.as_str(node) ?? fail eligibility("unsupported localization option")
+    }
+}
+
+fn l10n_option(options: Option<yaml.Doc>, key: str) -> Option<str> {
+    let .Some(doc) = options else { return .None }
+    let .Some(root) = doc.root_id() else { return .None }
+    let .Some(node) = doc.get(root, key) else { return .None }
+    if doc.is_null(node) { return .None }
+    doc.as_str(node)
+}
+
+fn check_localizations(root: str) needs { std.sys.Fs } fails { flux.Error } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text("$root/l10n.yaml")?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, .. } => fail eligibility(io_detail("reading $root/l10n.yaml", kind)),
+        std.Malformed { .. } => fail eligibility("reading $root/l10n.yaml: stream did not contain valid UTF-8"),
+    }
+    let doc: Option<yaml.Doc> = if text is .Some(text) {
+        try { .Some(yaml.parse(text)?) } catch { e => fail eligibility("parsing $root/l10n.yaml: ${e.msg} at line ${e.line} column ${e.col}") }
+    } else { .None }
+    // Missing or empty options behave like a null document in Rust.
+    let empty = if doc is .Some(doc) { doc.root_id() is .None } else { true }
+    for key in ["arb-dir", "output-dir", "output-localization-file", "template-arb-file"] { l10n_check(doc, key)? }
+    let arbs = std.path.join(root, l10n_option(doc, "arb-dir") ?? "lib/l10n")
+    let output_dir = if l10n_option(doc, "output-dir") is .Some(dir) { std.path.join(root, dir) } else { arbs.clone() }
+    let output = std.path.join(output_dir, l10n_option(doc, "output-localization-file") ?? "app_localizations.dart")
+    let template = std.path.join(arbs, l10n_option(doc, "template-arb-file") ?? "app_en.arb")
+    if is_file(output) { return }
+    if empty && !present(template) { return }
+    fail eligibility("required localization generation needs Flutter")
+}
+
+// .None reports an empty selection after printing the message; eligibility
+// rejections fail with code 7, hard input errors with code 1.
+pub fn admit(project: str, launcher: str, args: Vec<str>, closure: Map<str, str>) -> Option<Direct>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError } {
+    let root = try { std.sys.Fs.resolve(project)? } catch { std.sys.IoError { .. } => fail eligibility("resolving project directory") }
+    let req = flux.request.parse(args)?
+    let paths = Set.new<str>()
+    if req.targets.is_empty() {
+        if !is_dir("$root/test") {
+            std.sys.Stdio.eprintln("Test directory \"test\" not found.")
+            return .None
+        }
+        discover(root, "$root/test", mut paths)?
+        if paths.is_empty() {
+            std.sys.Stdio.eprintln("Test directory \"test\" does not appear to contain any test files.\nTest files must be in that directory and end with the pattern \"*_test.dart\".")
+            return .None
+        }
+    } else {
+        for target in req.targets {
+            if target.contains("?") { fail eligibility("requested Test Suite selector requires Flutter") }
+            let base = if std.path.OsPath.from_str(target).is_absolute() { target.clone() } else { std.path.join(root, target) }
+            discover(root, base, mut paths)?
+        }
+        if paths.is_empty() {
+            std.sys.Stdio.eprintln("Specified test directories do not appear to contain any test files.\nTest files must be in one of the specified directories and end with the pattern \"*_test.dart\".")
+            return .None
+        }
+    }
+    let suites = Vec.new<str>()
+    for path in paths.items_view() { suites.push(path.clone()) }
+    suites.sort()
+    let configs = Vec.with_capacity<str>(suites.len())
+    for suite in suites { configs.push(suite_configuration(root, suite)?) }
+
+    let flavor: Option<str> = if req.flavor is .Some(f) { .Some(f.clone()) } else { .None }
+    let defines = Vec.new<str>()
+    for define in req.defines { defines.push(define.clone()) }
+    let app = ""
+    let names = Vec.new<str>()
+    for name in closure.keys_view() { names.push(name.clone()) }
+    names.sort()
+    for name in names {
+        let .Some(dir) = closure.get_view(name) else { continue }
+        let spec_path = "$dir/pubspec.yaml"
+        let text = try { std.sys.Fs.read_text(spec_path)? } catch {
+            std.sys.IoError { kind, .. } => fail eligibility(io_detail("reading $spec_path", kind)),
+            std.Malformed { .. } => fail eligibility("reading $spec_path: stream did not contain valid UTF-8"),
+        }
+        let doc = try { yaml.parse(text)? } catch { e => fail eligibility("parsing $spec_path: ${e.msg} at line ${e.line} column ${e.col}") }
+        let .Some(node) = doc.root_id() else { continue }
+        if dir == root {
+            if doc.get(node, "name") is .Some(value) { app = doc.as_str(value) ?? "" }
+        }
+        let .Some(flutter) = doc.get(node, "flutter") else { continue }
+        if !doc.is_null(flutter) && doc.kind(flutter) != .Map { fail flux.Error { message: "expected a flutter map" } }
+        if doc.get(flutter, "generate") is .Some(generate) && !doc.is_null(generate) {
+            if doc.as_bool(generate) is .None { fail flux.Error { message: "flutter generate must be a boolean" } }
+            if dir == root && doc.as_bool(generate) == .Some(true) { check_localizations(root)? }
+        }
+        if dir == root && doc.get(flutter, "default-flavor") is .Some(default) && !doc.is_null(default) {
+            let flavor_name = doc.as_str(default) ?? fail flux.Error { message: "invalid default Flutter flavor" }
+            if flavor is .None { flavor = .Some(flavor_name.clone()) }
+        }
+    }
+    let host = try { flux.plugins.validate(closure)? } catch {
+        flux.Error { code: 7, message } => fail flux.Error { code: 7, message },
+        std.sys.IoError { kind, .. } => fail eligibility(io_detail("validating plugin declarations", kind)),
+        _ => fail eligibility("validating plugin declarations"),
+    }
+    if host {
+        for define in defines {
+            if define.starts_with("-Dflutter.dart_plugin_registrant=") { fail eligibility("custom Dart plugin registrant needs Flutter") }
+        }
+    }
+    if flavor is .Some(name) { defines.push("-DFLUTTER_APP_FLAVOR=$name") }
+    for key in ["FLUTTER_APP_FLAVOR", "FLUTTER_APP_BUILD_NAME", "FLUTTER_APP_BUILD_NUMBER"] {
+        if std.sys.Env.var(key) is .Some(_) { fail eligibility("reserved Flutter defines in the environment require Flutter") }
+    }
+    let sdk = try { flux.probe.discover(launcher, host)? } catch {
+        flux.Error { message, .. } => fail eligibility(message),
+        std.sys.IoError { kind, .. } => fail eligibility(io_detail("discovering the Flutter SDK", kind)),
+        _ => fail eligibility("discovering the Flutter SDK"),
+    }
+    let flutter_test = try { std.sys.Fs.resolve("${sdk.root}/packages/flutter_test")? } catch { std.sys.IoError { .. } => fail eligibility("SDK flutter_test is unavailable") }
+    if closure.get_view("flutter_test") != .Some(flutter_test) { fail eligibility("flutter_test does not resolve to the selected SDK") }
+    try { req.validate_names(sdk.dart)? } catch {
+        flux.Error { message, code } => fail flux.Error { message, code },
+        std.sys.IoError { kind, .. } => fail eligibility(io_detail("validating Flutter name filters", kind)),
+    }
+    let flavor_name = if flavor is .Some(name) { name.clone() } else { "" }
+    .Some(Direct {
+        sdk, root, suites, configs, packages: "$root/.dart_tool/package_config.json", app,
+        flavor: flavor_name, defines, filters: req.filters(), expanded: req.expanded, workers: req.workers,
+        update_goldens: req.update_goldens,
+    })
+}

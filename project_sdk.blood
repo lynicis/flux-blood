@@ -1,0 +1,125 @@
+namespace flux.project
+
+pub struct Sdk { dart: str, root: str = "", flutter: str = "" }
+
+pub fn cache_root() -> str needs { std.sys.Fs, std.sys.Env } fails { flux.Error, std.sys.IoError } {
+    let cache = if std.sys.Env.var("PUB_CACHE") is .Some(value) {
+        if value == "" { "." } else { value }
+    } else {
+        let .Some(home) = std.sys.home_dir() else {
+            fail flux.Error { message: "could not determine the home directory; set PUB_CACHE" }
+        }
+        join(home, ".pub-cache")
+    }
+    if is_absolute(cache) { cache } else { joined(std.sys.Fs.resolve(".")?, cache) }
+}
+
+pub fn metadata_cache() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(cache) && is_absolute(cache) { return join(cache, "flux") }
+    let .Some(home) = std.sys.home_dir() else { return "" }
+    let platform = if std.os.macos() { "Library/Caches" } else { ".cache" }
+    join(join(home, platform), "flux")
+}
+
+pub fn detect_sdk(dart_version: str) -> Sdk needs { std.sys.Fs, std.sys.Env } fails { flux.Error } {
+    if dart_version != "" {
+        let dart = flux.version.format_version(dart_version) ?? fail flux.Error { message: "invalid Dart version `$dart_version`" }
+        return Sdk { dart }
+    }
+    if std.sys.Env.var("FLUTTER_ROOT") is .Some(root) && root != "" && directory(join(root, "packages")) {
+        let absolute = if is_absolute(root) { root.clone() } else { std.sys.Fs.resolve(root) ?? root.clone() }
+        return flutter_sdk(absolute)?
+    }
+    let flutter = find_executable("flutter")
+    if flutter != "" {
+        let bin = parent_dir(flutter)
+        let name = std.path.file_name_in(std.path.host_flavor(), bin) ?? ""
+        if name != "bin" {
+            fail flux.Error { message: "unexpected flutter executable layout: $flutter" }
+        }
+        let root = parent_dir(bin)
+        if root != "" { return flutter_sdk(root)? }
+    }
+    let dart = find_executable("dart")
+    if dart == "" { fail flux.Error { message: "could not find Flutter or Dart on PATH (set FLUTTER_ROOT)" } }
+    let root = parent_dir(parent_dir(dart))
+    if root == "" { fail flux.Error { message: "unexpected dart executable layout" } }
+    let version = read_version(join(root, "version"))
+    if version == "" { fail flux.Error { message: "could not read the Dart version from $root" } }
+    Sdk { dart: version }
+}
+
+fn directory(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st is .Some(meta) && meta.kind == .Dir
+}
+
+fn parent_dir(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+fn find_executable(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return "" }
+    let windows = std.os.windows()
+    let suffixes: Vec<str> = if windows { [".bat", ".cmd", ".exe", ""] } else { [""] }
+    for dir in std.path.split_paths(path) {
+        for suffix in suffixes {
+            let candidate = join(dir, "$name$suffix")
+            if file_stat(candidate).is_some() { return std.sys.Fs.resolve(candidate) ?? candidate }
+        }
+    }
+    ""
+}
+
+fn read_version(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    flux.version.format_version(text) ?? ""
+}
+
+fn flutter_sdk(root: str) -> Sdk needs { std.sys.Fs } fails { flux.Error } {
+    let dart_path = join(root, "bin/cache/dart-sdk/version")
+    let dart = read_version(dart_path)
+    if dart == "" { fail flux.Error { message: "could not read the bundled Dart version from $dart_path" } }
+    let flutter = framework_version(join(root, "bin/cache/flutter.version.json"))
+    let version = if flutter is .Some(value) {
+        flux.version.format_version(value) ?? ""
+    } else { read_version(join(root, "version")) }
+    Sdk { dart: dart, root: root.clone(), flutter: version }
+}
+
+fn framework_version(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(source) = text else { return .None }
+    let json: Option<std.json.Doc> = try std.json.Doc.parse(source)
+    let .Some(doc) = json else { return .None }
+    let .Some(value) = doc.root().get("frameworkVersion") else { return .None }
+    value.as_str()
+}
+
+fn sdk_matches_name(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(join(dir, "pubspec.yaml"))
+    let .Some(source) = text else { return false }
+    let parsed: Option<flux.Manifest> = try parse(source, dir)
+    parsed is .Some(pkg) && (name == "" || pkg.name == name)
+}
+
+pub fn sdk_dir(sdk: str, name: str) -> str needs { std.sys.Fs } {
+    if sdk == "" { return "" }
+    let roots: Vec<str> = [join(sdk, "packages"), join(sdk, "bin/cache/pkg")]
+    if name != "" {
+        if !valid_name(name) { return "" }
+        for root in roots {
+            let candidate = join(root, name)
+            if sdk_matches_name(candidate, name) { return candidate }
+        }
+    }
+    for root in roots {
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(root)
+        if entries is .Some(dirs) {
+            for dir in dirs {
+                if dir.name == name { continue }
+                let candidate = join(root, dir.name)
+                if sdk_matches_name(candidate, name) { return candidate }
+            }
+        }
+    }
+    ""
+}

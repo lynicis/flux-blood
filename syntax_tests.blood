@@ -1,0 +1,49 @@
+namespace flux.syntax
+
+fn rejected(source: str) -> str {
+    try { let _ = parse("suite.dart", source)?; "" } catch { err => err.message }
+}
+
+test "Dart comments do not swallow code or count CRLF twice" {
+    for newline in ["\r", "\n", "\r\n"] {
+        assert rejected("void main() {} // note${newline}class Unsupported {}").starts_with("suite.dart:2:")
+        assert rejected("/* note${newline} /* inner */ */ class Unsupported {}").starts_with("suite.dart:2:")
+    }
+    assert rejected("/* missing").contains("unterminated block comment")
+    assert rejected("// note\n//\t@dart\t=\t2.19 \r\nvoid main() {}").contains("language-version overrides are unsupported")
+    assert rejected("/// @dart = 2.19\n// @dart = 2.19.0\nvoid main() { // @dart = 2.19\n}").is_empty()
+}
+
+test "library names, imports and raw strings retain their boundaries" {
+    let lib = parse("test.dart", "\u{feff}library example.src.calculator; import 'a.dart'; export r'b$$.dart'; void main() {}")?
+    assert lib.directives[0].uri == "a.dart" && !lib.directives[0].exported
+    assert lib.directives[1].uri == "b$$.dart" && lib.directives[1].exported
+    for name in [".example", "example.", "example..calculator", "example.1"] {
+        assert !rejected("library $name; void main() {}").is_empty()
+    }
+    assert rejected("void main() { 'unfinished\\").contains("unterminated string")
+    assert rejected("void main() { 'a$$b'; }").contains("interpolation")
+    assert !rejected("int f() => value.member;").is_empty()
+}
+
+test "Dart signed minimum is one literal and equality does not chain" {
+    let lib = parse("test.dart", "int f() => -09223372036854775808;")?
+    let .Literal { value } = lib.exprs[0].kind else { assert false; return }
+    assert value == .Int { n: std.i64.MIN }
+    for literal in ["9223372036854775808", "-9223372036854775809"] {
+        assert rejected("int f() => $literal;").contains("exceeds signed 64-bit range")
+    }
+    assert !rejected("bool f() => true == false == false;").is_empty()
+}
+
+test "Dart precedence and expression limits are checked before execution" {
+    let lib = parse("test.dart", "int f() => 1 + 2 * 3;")?
+    let .Binary { op, right, .. } = lib.exprs[4].kind else { assert false; return }
+    assert op == "+"
+    assert lib.exprs[right].kind is .Binary { op: "*", .. }
+    let chain = "1"
+    let nested = "true"
+    for _ in 0..65 { chain.push(" + 1"); nested.push("!") }
+    assert rejected("int f() => $chain;").contains("chain limit exceeded")
+    assert rejected("bool f() => ${nested[4..nested.len()]}true;").contains("nesting limit exceeded")
+}

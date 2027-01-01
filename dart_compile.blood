@@ -1,0 +1,350 @@
+namespace flux.dart
+
+@derive(Copy, Eq)
+struct DartFunctionId { module: u64, index: u64 }
+
+@derive(Copy, Eq)
+enum DartTarget {
+    Function { id: DartFunctionId }, Test, Group, SetUp, Expect, Equals, BoolMatcher { value: bool },
+}
+
+@derive(Copy, Eq)
+enum DartScope { Registration, Test, Function }
+
+@derive(Copy)
+struct DartContext { module: u64, scope: DartScope }
+
+struct DartSource { modules: [Module], libraries: [flux.syntax.Library] }
+
+fn dart_diagnostic(src: DartSource, module: u64, line: u64, message: str) -> flux.Error {
+    flux.syntax.diagnostic(src.modules[module].path, line, message)
+}
+
+struct DartExporter { module: u64, line: u64 }
+
+fn dart_public_names(src: DartSource) -> Vec<Map<str, DartFunctionId>> fails { flux.Error } {
+    let names = Vec.with_capacity<Map<str, DartFunctionId>>(src.modules.len())
+    let exporters = Vec.new<Vec<DartExporter>>()
+    for _ in 0..src.modules.len() { exporters.push([]) }
+    let pending = Vec.new<(str, DartFunctionId, u64)>()
+    for module in 0..src.modules.len() {
+        let local = Map.new<str, DartFunctionId>()
+        let library = src.libraries[src.modules[module].source]
+        for index in 0..library.functions.len() {
+            let f = library.functions[index]
+            let id = DartFunctionId { module, index }
+            if local.contains(f.name) {
+                fail dart_diagnostic(src, module, f.line, "duplicate function `${f.name}`")
+            }
+            local.insert(f.name.clone(), id)
+            if !f.name.starts_with("_") { pending.push((f.name.clone(), id, module)) }
+        }
+        names.push(local)
+        for edge in src.modules[module].exports {
+            exporters[edge.1].push(DartExporter { module, line: edge.0 })
+        }
+    }
+    // Seed every local name before propagating exports, including through cycles.
+    while !pending.is_empty() {
+        let (name, id, target) = pending.pop() ?? return names
+        for exporter in exporters[target] {
+            let module = exporter.module
+            if names[module].lookup(name) is .Some(existing) {
+                if existing.module != module && existing != id {
+                    fail dart_diagnostic(src, module, exporter.line, "ambiguous export `$name`")
+                }
+            } else {
+                names[module].insert(name.clone(), id)
+                pending.push((name.clone(), id, module))
+            }
+        }
+    }
+    names
+}
+
+struct DartInstruction { line: u64, op: DartCode }
+
+@derive(Copy, Eq)
+enum DartBinary { Add, Sub, Mul, Modulo, Eq, Ne }
+
+enum DartCode {
+    Push { value: flux.syntax.Value }, Load { slot: u64 }, Store, DeclareLate, Assign { slot: u64 }, Discard, Return,
+    Negate, Not, Binary { op: DartBinary }, Call { module: u64, code: u64, argc: u64 },
+    Register { code: u64 }, Group { code: u64 }, SetUp { code: u64 }, Expect,
+}
+
+struct DartCompiler {
+    names: Vec<Map<str, DartFunctionId>>,
+    starts: Vec<u64>,
+    bodies: Vec<Vec<DartInstruction>>,
+}
+
+@derive(Copy)
+struct DartLocal { ty: DartType, slot: u64, writable: bool }
+
+@derive(Copy, Eq)
+enum DartType { Int, Bool, String, Void }
+
+fn dart_type(name: str) -> DartType {
+    match name { "int" => .Int, "bool" => .Bool, "String" => .String, "void" => .Void, _ => .Void }
+}
+
+fn dart_type_name(ty: DartType) -> str {
+    match ty { .Int => "int", .Bool => "bool", .String => "String", .Void => "void" }
+}
+
+fn dart_lookup(c: DartCompiler, src: DartSource, ctx: DartContext, name: str, line: u64) -> Option<DartTarget> fails { flux.Error } {
+    if c.names[ctx.module].lookup(name) is .Some(id) {
+        if id.module == ctx.module { return .Some(.Function { id }) }
+    }
+    if name.starts_with("_") { return .None }
+    let module = src.modules[ctx.module]
+    let target: Option<DartTarget> = .None
+    if module.test_api {
+        target = match name {
+            "test" => .Some(.Test), "group" => .Some(.Group), "setUp" => .Some(.SetUp),
+            "expect" => .Some(.Expect), "equals" => .Some(.Equals),
+            "isTrue" => .Some(.BoolMatcher { value: true }), "isFalse" => .Some(.BoolMatcher { value: false }),
+            _ => .None,
+        }
+    }
+    for import_id in module.imports {
+        if c.names[import_id].lookup(name) is .Some(id) {
+            let imported = DartTarget.Function { id }
+            if target.is_some() && target != .Some(imported) {
+                fail dart_diagnostic(src, ctx.module, line, "ambiguous imported name `$name`")
+            }
+            target = .Some(imported)
+        }
+    }
+    target
+}
+
+fn dart_target(c: DartCompiler, src: DartSource, ctx: DartContext, name: str, line: u64, locals: Map<str, DartLocal>) -> DartTarget fails { flux.Error } {
+    if locals.contains(name) { fail dart_diagnostic(src, ctx.module, line, "local `$name` is not a function") }
+    dart_lookup(c, src, ctx, name, line)? ?? fail dart_diagnostic(src, ctx.module, line, "unknown or unsupported function `$name`")
+}
+
+fn dart_local(src: DartSource, ctx: DartContext, name: str, line: u64, locals: Map<str, DartLocal>) -> DartLocal fails { flux.Error } {
+    locals.lookup(name) ?? fail dart_diagnostic(src, ctx.module, line, "unknown or unsupported value `$name`")
+}
+
+fn dart_scalar(src: DartSource, ctx: DartContext, line: u64, ty: DartType) fails { flux.Error } {
+    if ty == .Void { fail dart_diagnostic(src, ctx.module, line, "expected a scalar value, got `void`") }
+}
+
+fn dart_require(src: DartSource, ctx: DartContext, line: u64, want: DartType, got: DartType) fails { flux.Error } {
+    if want != got {
+        fail dart_diagnostic(src, ctx.module, line, "expected `${dart_type_name(want)}`, got `${dart_type_name(got)}`")
+    }
+}
+
+fn dart_compile(src: DartSource, entry: u64) -> Vec<Vec<DartInstruction>> fails { flux.Error } {
+    let names = dart_public_names(src)?
+    let starts = Vec.with_capacity<u64>(src.modules.len())
+    let total = 0u64
+    for module in src.modules {
+        starts.push(total)
+        total += src.libraries[module.source].functions.len()
+    }
+    let bodies = Vec.new<Vec<DartInstruction>>()
+    for _ in 0..total { bodies.push(Vec.new<DartInstruction>()) }
+    let c = DartCompiler { names, starts, bodies }
+    for module in 0..src.modules.len() {
+        let functions = src.libraries[src.modules[module].source].functions
+        for index in 0..functions.len() {
+            let f = functions[index]
+            let ctx = DartContext { module, scope: if module == 0 && index == entry { .Registration } else { .Function } }
+            let params = Map.new<str, DartLocal>()
+            for param in f.params {
+                if params.contains(param.1) { fail dart_diagnostic(src, module, f.line, "duplicate parameter `${param.1}`") }
+                params.insert(param.1.clone(), DartLocal { ty: dart_type(param.0), slot: params.len(), writable: true })
+            }
+            let code = dart_body(mut c, src, ctx, f.body, move params, dart_type(f.result), f.line)?
+            let _ = c.bodies.replace(c.starts[module] + index, code) ?? []
+        }
+    }
+    c.bodies
+}
+
+fn dart_body(mut c: DartCompiler, src: DartSource, ctx: DartContext, body: [flux.syntax.Stmt], move bindings: Map<str, DartLocal>, result: DartType, line: u64) -> Vec<DartInstruction> fails { flux.Error } {
+    let locals = move bindings
+    let out = Vec.new<DartInstruction>()
+    let returned = false
+    let exprs = src.libraries[src.modules[ctx.module].source].exprs
+    for stmt in body {
+        let at = stmt.line
+        if returned { fail dart_diagnostic(src, ctx.module, at, "statements after a return are unsupported") }
+        let op: DartCode = match stmt.kind {
+            .Local { declared, name, initializer, mutable } => {
+                let found = dart_lookup(c, src, ctx, name, at)?
+                if locals.contains(name) || (found is .Some(t) && !(t is .BoolMatcher { .. })) {
+                    fail dart_diagnostic(src, ctx.module, at, "duplicate or shadowing local `$name` is unsupported")
+                }
+                let (save, ty): (DartCode, DartType) = if initializer is .Some(id) {
+                    let got = dart_expr(mut c, src, ctx, id, locals, mut out)?
+                    dart_scalar(src, ctx, exprs[id].line, got)?
+                    if declared.is_empty() { (.Store, got) } else {
+                        let want = dart_type(declared)
+                        dart_require(src, ctx, exprs[id].line, want, got)?
+                        (.Store, want)
+                    }
+                } else {
+                    (.DeclareLate, dart_type(declared))
+                }
+                locals.insert(name.clone(), DartLocal { ty, slot: locals.len(), writable: mutable })
+                save
+            },
+            .Assign { name, value } => {
+                let local = dart_local(src, ctx, name, at, locals)?
+                if !local.writable { fail dart_diagnostic(src, ctx.module, at, "cannot assign to final local `$name`") }
+                let ty = dart_expr(mut c, src, ctx, value, locals, mut out)?
+                dart_require(src, ctx, exprs[value].line, local.ty, ty)?
+                .Assign { slot: local.slot }
+            },
+            .Return { value } => {
+                if value is .Some(id) {
+                    let ty = dart_expr(mut c, src, ctx, id, locals, mut out)?
+                    dart_scalar(src, ctx, exprs[id].line, ty)?
+                    dart_require(src, ctx, at, result, ty)?
+                } else {
+                    dart_require(src, ctx, at, result, .Void)?
+                    out.push(DartInstruction { line: at, op: .Push { value: .Void } })
+                }
+                returned = true
+                .Return
+            },
+            .Eval { value } => {
+                let _ = dart_expr(mut c, src, ctx, value, locals, mut out)?
+                .Discard
+            },
+        }
+        out.push(DartInstruction { line: at, op })
+    }
+    if !returned && result != .Void {
+        fail dart_diagnostic(src, ctx.module, line, "missing return value of type `${dart_type_name(result)}`")
+    }
+    out
+}
+
+fn dart_callback(mut c: DartCompiler, src: DartSource, ctx: DartContext, id: u64, locals: Map<str, DartLocal>) -> u64 fails { flux.Error } {
+    let expr = src.libraries[src.modules[ctx.module].source].exprs[id]
+    let .Callback { body } = expr.kind else {
+        fail dart_diagnostic(src, ctx.module, expr.line, "expected a synchronous callback `() { ... }`")
+    }
+    let code = dart_body(mut c, src, ctx, body, locals.clone(), .Void, expr.line)?
+    let index = c.bodies.len()
+    c.bodies.push(code)
+    index
+}
+
+fn dart_expr(mut c: DartCompiler, src: DartSource, ctx: DartContext, id: u64, locals: Map<str, DartLocal>, mut out: Vec<DartInstruction>) -> DartType fails { flux.Error } {
+    let exprs = src.libraries[src.modules[ctx.module].source].exprs
+    let expr = exprs[id]
+    let line = expr.line
+    let spec: (DartCode, DartType) = match expr.kind {
+        .Literal { value } => (.Push { value: value.clone() }, dart_type(value.ty())),
+        .Local { name } => {
+            let local = dart_local(src, ctx, name, line, locals)?
+            (.Load { slot: local.slot }, local.ty)
+        },
+        .Callback { .. } => fail dart_diagnostic(src, ctx.module, line, "callbacks are supported only in supported test API calls"),
+        .Negate { arg } => {
+            let ty = dart_expr(mut c, src, ctx, arg, locals, mut out)?
+            dart_require(src, ctx, line, .Int, ty)?
+            (.Negate, .Int)
+        },
+        .Not { arg } => {
+            let ty = dart_expr(mut c, src, ctx, arg, locals, mut out)?
+            dart_require(src, ctx, line, .Bool, ty)?
+            (.Not, .Bool)
+        },
+        .Binary { op, left, right } => {
+            let lhs = dart_expr(mut c, src, ctx, left, locals, mut out)?
+            let rhs = dart_expr(mut c, src, ctx, right, locals, mut out)?
+            let binary: DartBinary = match op {
+                "+" => .Add, "-" => .Sub, "*" => .Mul, "%" => .Modulo, "==" => .Eq, "!=" => .Ne,
+                _ => fail dart_diagnostic(src, ctx.module, line, "unsupported operator `$op`"),
+            }
+            let ty: DartType = if binary is .Eq | .Ne {
+                dart_scalar(src, ctx, exprs[left].line, lhs)?
+                dart_scalar(src, ctx, exprs[right].line, rhs)?
+                .Bool
+            } else {
+                dart_require(src, ctx, exprs[left].line, .Int, lhs)?
+                dart_require(src, ctx, exprs[right].line, .Int, rhs)?
+                .Int
+            }
+            (.Binary { op: binary }, ty)
+        },
+        .Call { name, args } => dart_call(mut c, src, ctx, name, args, line, locals, mut out)?,
+    }
+    let (op, ty) = move spec
+    out.push(DartInstruction { line, op })
+    ty
+}
+
+fn dart_call(mut c: DartCompiler, src: DartSource, ctx: DartContext, name: str, args: [u64], line: u64, locals: Map<str, DartLocal>, mut out: Vec<DartInstruction>) -> (DartCode, DartType) fails { flux.Error } {
+    let target = dart_target(c, src, ctx, name, line, locals)?
+    let exprs = src.libraries[src.modules[ctx.module].source].exprs
+    let op: DartCode = match target {
+        .Function { id } => {
+            let f = src.libraries[src.modules[id.module].source].functions[id.index]
+            if args.len() != f.params.len() {
+                fail dart_diagnostic(src, ctx.module, line, "`$name` takes ${f.params.len()} positional arguments, got ${args.len()}")
+            }
+            for i in 0..args.len() {
+                let ty = dart_expr(mut c, src, ctx, args[i], locals, mut out)?
+                dart_require(src, ctx, exprs[args[i]].line, dart_type(f.params[i].0), ty)?
+            }
+            return (.Call { module: id.module, code: c.starts[id.module] + id.index, argc: args.len() }, dart_type(f.result))
+        },
+        .Test | .Group | .SetUp if ctx.scope != .Registration => {
+            fail dart_diagnostic(src, ctx.module, line, "`$name` is only supported while registering tests")
+        },
+        .Test | .Group => {
+            if args.len() != 2 { fail dart_diagnostic(src, ctx.module, line, "expected `$name(name, () { ... })`") }
+            let ty = dart_expr(mut c, src, ctx, args[0], locals, mut out)?
+            dart_require(src, ctx, exprs[args[0]].line, .String, ty)?
+            let scope: DartScope = if target == .Group { .Registration } else { .Test }
+            let code = dart_callback(mut c, src, DartContext { module: ctx.module, scope }, args[1], locals)?
+            if target == .Group { .Group { code } } else { .Register { code } }
+        },
+        .SetUp => {
+            if args.len() != 1 { fail dart_diagnostic(src, ctx.module, line, "expected `setUp(() { ... })`") }
+            let code = dart_callback(mut c, src, DartContext { module: ctx.module, scope: .Test }, args[0], locals)?
+            .SetUp { code }
+        },
+        .Expect => {
+            if ctx.scope == .Registration {
+                fail dart_diagnostic(src, ctx.module, line, "`expect` is only supported inside test or setup callbacks")
+            }
+            if args.len() != 2 { fail dart_diagnostic(src, ctx.module, line, "expected `expect(actual, expected)`") }
+            let ty = dart_expr(mut c, src, ctx, args[0], locals, mut out)?
+            dart_scalar(src, ctx, exprs[args[0]].line, ty)?
+            dart_matcher(mut c, src, ctx, args[1], locals, mut out)?
+            .Expect
+        },
+        .BoolMatcher { .. } => fail dart_diagnostic(src, ctx.module, line, "`$name` is a matcher, not a function"),
+        .Equals => fail dart_diagnostic(src, ctx.module, line, "`equals` is only supported as the second argument to `expect`"),
+    }
+    (op, .Void)
+}
+
+fn dart_matcher(mut c: DartCompiler, src: DartSource, ctx: DartContext, expected: u64, locals: Map<str, DartLocal>, mut out: Vec<DartInstruction>) fails { flux.Error } {
+    let exprs = src.libraries[src.modules[ctx.module].source].exprs
+    let expr = exprs[expected]
+    let id = expected
+    if expr.kind is .Local { name } && !locals.contains(name) {
+        if dart_lookup(c, src, ctx, name, expr.line)? is .Some(.BoolMatcher { value }) {
+            out.push(DartInstruction { line: expr.line, op: .Push { value: .Bool { b: value } } })
+            return
+        }
+    }
+    if expr.kind is .Call { name, args } && dart_target(c, src, ctx, name, expr.line, locals)? == .Equals {
+        if args.len() != 1 { fail dart_diagnostic(src, ctx.module, expr.line, "expected `equals(value)`") }
+        id = args[0]
+    }
+    let ty = dart_expr(mut c, src, ctx, id, locals, mut out)?
+    dart_scalar(src, ctx, exprs[id].line, ty)?
+}

@@ -1,0 +1,241 @@
+namespace flux.project
+
+pub const DEFAULT_HOST: str = "https://pub.dev"
+
+pub fn parse(text: str, base: str) -> flux.Manifest fails { flux.Error } {
+    let doc = yaml_doc(text, "pubspec")?
+    manifest(doc, base)?
+}
+
+fn yaml_doc(text: str, context: str) -> yaml.Doc fails { flux.Error } {
+    try {
+        yaml.parse_with(text, yaml.Options { allow_duplicate_keys: false, validate_aliases: true })?
+    } catch {
+        yaml.Error { line, col, msg, .. } => fail flux.Error { message: "parsing $context: $msg at line $line column $col" },
+    }
+}
+
+fn yaml_scalar(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    let .Some(value) = doc.resolve(node) else { return .None }
+    if doc.is_null(value) || doc.as_bool(value).is_some() { return .None }
+    doc.as_str(value)
+}
+
+fn yaml_string(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    let .Some(value) = doc.resolve(node) else { return .None }
+    if doc.as_f64(value).is_some() { return .None }
+    yaml_scalar(doc, value)
+}
+
+fn field(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<str> {
+    let .Some(value) = doc.get(node, key) else { return .None }
+    yaml_scalar(doc, value)
+}
+
+fn valid_name(name: str) -> bool {
+    if name == "" { return false }
+    let bs: [u8] = name
+    for ch in bs {
+        if !std.text.is_ascii_lower(ch) && !std.text.is_ascii_digit(ch) && ch != 95u8 { return false }
+    }
+    true
+}
+
+fn check_name(name: str) fails { flux.Error } {
+    if !valid_name(name) { fail flux.Error { message: "invalid package name `$name`" } }
+}
+
+fn join(base: str, path: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, path)
+}
+
+fn joined(base: str, path: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), join(base, path))
+}
+
+fn is_absolute(path: str) -> bool { std.path.OsPath.from_str(path).is_absolute() }
+
+fn trim_slashes(url: str) -> str {
+    let bytes: [u8] = url
+    let end = bytes.len
+    while end > 0 && bytes[end - 1] == 47u8 { end -= 1 }
+    if end == bytes.len { return url.clone() }
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+fn normalized_host(url: str) -> str {
+    let host = trim_slashes(url)
+    if host == "" { DEFAULT_HOST } else { host }
+}
+
+fn checked_constraint(value: str) -> str fails { flux.Error } {
+    if std.text.trim(value) == "" { return "any" }
+    flux.version.matches(value, "0.0.0")?
+    value.clone()
+}
+
+fn manifest(doc: yaml.Doc, base: str) -> flux.Manifest fails { flux.Error } {
+    let .Some(root) = doc.root_id() else { fail flux.Error { message: "pubspec is missing `name`" } }
+    let .Some(name) = field(doc, root, "name") else { fail flux.Error { message: "pubspec is missing `name`" } }
+    check_name(name)?
+    let raw_version = field(doc, root, "version").unwrap_or("0.0.0")
+    let version = flux.version.format_version(raw_version) ?? fail flux.Error { message: "invalid `version`: $raw_version" }
+    let sdk = ""
+    let flutter = ""
+    if doc.get(root, "environment") is .Some(env) {
+        let node = doc.resolve(env).unwrap_or(env)
+        if doc.kind(node) == .Map {
+            if field(doc, node, "sdk") is .Some(value) { sdk = checked_constraint(value)? }
+            if field(doc, node, "flutter") is .Some(value) { flutter = checked_constraint(value)? }
+        } else if yaml_string(doc, node) is .Some(value) {
+            sdk = checked_constraint(value)?
+        } else if !doc.is_null(node) {
+            fail flux.Error { message: "`environment` must be a mapping" }
+        }
+    }
+    let deps = dependencies(doc, root, "dependencies", base, false)?
+    for dep in move dependencies(doc, root, "dev_dependencies", base, true)? { deps.push(move dep) }
+    let overrides = dependencies(doc, root, "dependency_overrides", base, false)?
+    flux.Manifest { name: name, version: version, sdk: sdk, flutter: flutter, deps: deps, overrides: overrides }
+}
+
+fn dependencies(doc: yaml.Doc, root: yaml.NodeId, section: str, base: str, dev: bool) -> Vec<flux.Dependency> fails { flux.Error } {
+    let .Some(reference) = doc.get(root, section) else { return [] }
+    let node = doc.resolve(reference).unwrap_or(reference)
+    if doc.is_null(node) { return [] }
+    if doc.kind(node) != .Map { fail flux.Error { message: "`$section` must be a mapping" } }
+    let deps: Vec<flux.Dependency> = []
+    let cursor = doc.first_child(node)
+    while cursor is .Some(key) {
+        let .Some(name) = yaml_string(doc, key) else { fail flux.Error { message: "`$section` contains a non-string key" } }
+        check_name(name)?
+        let .Some(value) = doc.next_child(node, key) else { break }
+        let dep = try { dependency(doc, value, name, base, dev)? } catch {
+            flux.Error { message, .. } => fail flux.Error { message: "dependency `$name`: $message" },
+        }
+        deps.push(move dep)
+        cursor = doc.next_child(node, value)
+    }
+    deps.sort_by { a, b => a.name.cmp(b.name) }
+    deps
+}
+
+fn dependency(doc: yaml.Doc, raw: yaml.NodeId, name: str, base: str, dev: bool) -> flux.Dependency fails { flux.Error } {
+    let value = doc.resolve(raw).unwrap_or(raw)
+    let dep = flux.Dependency { name: name.clone(), dev: dev }
+    if doc.is_null(value) { return dep }
+    if yaml_string(doc, value) is .Some(constraint) {
+        dep.constraint = checked_constraint(constraint)?
+        return dep
+    }
+    if doc.kind(value) != .Map { fail flux.Error { message: "dependency must be a string or mapping" } }
+    if field(doc, value, "version") is .Some(constraint) { dep.constraint = checked_constraint(constraint)? }
+    if field(doc, value, "sdk") is .Some(sdk) {
+        dep.source = "sdk"
+        dep.url = sdk
+    } else if field(doc, value, "path") is .Some(path) {
+        dep.source = "path"
+        dep.url = ""
+        // Keep parent components until the resolver has followed any intervening symlink.
+        dep.path = join(base, path)
+    } else if doc.get(value, "git") is .Some(reference) {
+        dep.source = "git"
+        let git = doc.resolve(reference).unwrap_or(reference)
+        if yaml_string(doc, git) is .Some(url) {
+            dep.url = url
+        } else if doc.kind(git) == .Map {
+            if doc.get(git, "tag_pattern").is_some() { fail flux.Error { message: "git `tag_pattern` dependencies are not supported" } }
+            let .Some(url) = field(doc, git, "url") else { fail flux.Error { message: "git dependency is missing `url`" } }
+            dep.url = url
+            dep.git_ref = field(doc, git, "ref").unwrap_or("")
+            dep.path = field(doc, git, "path").unwrap_or("")
+        } else { fail flux.Error { message: "`git` must be a URL or mapping" } }
+    } else if doc.get(value, "hosted") is .Some(reference) {
+        let hosted = doc.resolve(reference).unwrap_or(reference)
+        if doc.kind(hosted) == .Map {
+            let .Some(url) = field(doc, hosted, "url") else { fail flux.Error { message: "`hosted` mapping is missing `url`" } }
+            dep.url = normalized_host(url)
+        } else if yaml_string(doc, hosted) is .Some(url) {
+            dep.url = normalized_host(url)
+        } else if !doc.is_null(hosted) {
+            fail flux.Error { message: "`hosted` must be a URL or mapping" }
+        }
+    }
+    dep
+}
+
+pub fn cache_dir(cache: str, name: str, version: str, url: str) -> str {
+    let host = cache_host(url)
+    join(join(join(cache, "hosted"), host), "$name-$version")
+}
+
+fn cache_host(url: str) -> str {
+    if url == "" { return "pub.dev" }
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    if parsed is .Some(value) && value.host != "" && value.host != "." && value.host != ".." {
+        let host = if std.os.windows() { value.host.replace(":", "_") } else { value.host.clone() }
+        if value.port is .Some(port) { return "${host}_$port" }
+        return host
+    }
+    let sanitized = trim_slashes(url).replace("/", "_").replace(":", "_").replace("\\", "_")
+    if sanitized == "" || sanitized == "." || sanitized.contains("..") || sanitized.contains("@") {
+        let digest = std.crypto.sha256(url)
+        return "host_${std.enc.hex_str(digest[0..8])}"
+    }
+    sanitized
+}
+
+pub fn file_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match metadata { .Some(st) if st.kind == .File => .Some(st), _ => .None }
+}
+
+pub fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+}
+
+pub fn root_manifest(text: str, override_text: Option<str>, root: str) -> flux.Manifest fails { flux.Error } {
+    let doc = yaml_doc(text, "${join(root, "pubspec.yaml")}")?
+    let spec = manifest(doc, root)?
+    if doc.root_id() is .Some(node) && (doc.get(node, "workspace").is_some() || field(doc, node, "resolution").unwrap_or("") == "workspace") {
+        fail flux.Error { message: "workspace pubspecs are not supported by flux yet" }
+    }
+    if override_text is .Some(overrides) {
+        let extra = yaml_doc(overrides, "pubspec_overrides.yaml")?
+        if extra.root_id() is .Some(node) && extra.get(node, "dependency_overrides").is_some() {
+            spec.overrides = dependencies(extra, node, "dependency_overrides", root, false)?
+        }
+    }
+    spec
+}
+
+pub fn load(root: str, dart_version: str, verbose: bool) -> flux.Project
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let sdk = detect_sdk(dart_version)?
+    let text = std.sys.Fs.read_text(join(root, "pubspec.yaml"))?
+    let extra = read_optional(join(root, "pubspec_overrides.yaml"))?
+    let spec = root_manifest(text, extra, root)?
+    let cache = cache_root()?
+    let lock_text = read_optional(join(root, "pubspec.lock"))?
+    let entries = if lock_text is .Some(lock) { locked(root, cache, sdk.root, lock)? } else { [] }
+    if verbose {
+        let root_version = explicit_version(text)
+        let flutter = if sdk.flutter == "" { "none" } else { sdk.flutter.clone() }
+        std.sys.Stdio.eprintln("flux 0.3.0")
+        std.sys.Stdio.eprintln("project: $root (${spec.name} $root_version)")
+        std.sys.Stdio.eprintln("Dart ${sdk.dart} / Flutter $flutter")
+        std.sys.Stdio.eprintln("pub cache: $cache")
+    }
+    flux.Project { root: root.clone(), manifest: spec, dart: sdk.dart, sdk: sdk.root, flutter: sdk.flutter, cache, locked: entries, lock_text, verbose }
+}
+
+fn explicit_version(text: str) -> str {
+    let parsed: Option<yaml.Doc> = try yaml.parse(text)
+    let .Some(doc) = parsed else { return "" }
+    let .Some(node) = doc.root_id() else { return "" }
+    field(doc, node, "version").unwrap_or("")
+}

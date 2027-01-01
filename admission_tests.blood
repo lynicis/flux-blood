@@ -1,0 +1,33 @@
+namespace flux.admission
+
+test "SDK runtime dependencies stop before development dependencies" {
+    let doc = yaml.parse("dependencies:\n  a: any\ndev_dependencies:\n  b: any\n")?
+    let deps = dependencies(doc, "dependencies", "/pkg")?
+    assert deps.contains("a")
+    assert !deps.contains("dev_dependencies")
+    assert !deps.contains("b")
+}
+
+test "package paths must remain inside their own package" {
+    assert location("/app/.dart_tool", "../", "lib/")? == "/app"
+    assert location("/app/.dart_tool", "file:///cache/foo%20bar", "lib/")? == "/cache/foo bar"
+    assert (try location("/app", "lib/", "../library")).is_err()
+    assert (try location("/app", "lib/", "%2e%2e/elsewhere")).is_err()
+    assert (try location("/app", "https://example.com", "")).is_err()
+}
+
+test "graph rejects legacy transitive development edges and duplicate fields" {
+    let prefix = "{\"configVersion\":1,\"roots\":[\"app\"],\"packages\":[{\"name\":\"pkg\",\"version\":\"1.0.0\",\"dependencies\":[],"
+    assert graph("${prefix}\"devDependencies\":[]}]}", "app")?.contains("pkg")
+    for key in ["dev_dependencies", "dependencies"] {
+        let result: Option<Map<str, Node>> = try graph("${prefix}\"$key\":[\"unexpected\"]}]}", "app")
+        assert result.is_none()
+    }
+}
+
+test "language version has exactly two canonical decimal components" {
+    assert language_version("3.12")
+    assert !language_version("03.12")
+    assert !language_version("3.12.1")
+    assert !language_version("3.2147483648")
+}

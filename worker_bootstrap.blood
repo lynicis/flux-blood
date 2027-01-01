@@ -1,0 +1,136 @@
+namespace flux.worker
+
+const TEMPLATE: str = r#"import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:stack_trace/stack_trace.dart';
+import 'package:test_api/backend.dart';
+
+// FLUX_IMPORTS
+
+const packageConfigLocation = FLUX_PACKAGE_CONFIG;
+
+Future<void> main() async {
+  final port = Platform.environment['SERVER_PORT'];
+  final token = Platform.environment['FLUX_TEST_TOKEN'];
+  final socket = await WebSocket.connect(
+    'ws://127.0.0.1:$port/$token',
+    compression: CompressionOptions.compressionOff,
+  );
+  final filters = Platform.environment['FLUX_TEST_FILTERS'];
+  bool Function(String)? matches;
+  if (filters != null) {
+    final values = jsonDecode(filters) as List;
+    final patterns = (values[0] as List)
+        .cast<String>()
+        .map(RegExp.new)
+        .toList();
+    final literals = (values[1] as List).cast<String>();
+    matches = (name) =>
+        patterns.every((pattern) => name.contains(pattern)) &&
+        literals.every((literal) => name.contains(literal));
+  }
+  final errors = ReceivePort();
+  final channel = RemoteListener.start(() {
+    Isolate.current.setErrorsFatal(false);
+    Isolate.current.addErrorListener(errors.sendPort);
+    errors.listen((dynamic pair) {
+      Zone.current.handleUncaughtError(
+        IsolateSpawnException(pair[0] as String),
+        Trace.parse(pair[1] as String? ?? ''),
+      );
+    });
+    return runSuite;
+  });
+  socket.map((message) => jsonDecode(message as String)).pipe(channel.sink);
+  try {
+    final selected = matches;
+    final events = selected == null
+        ? channel.stream
+        : channel.stream.map((event) => selectCases(event, selected));
+    await socket.addStream(events.map(jsonEncode));
+  } finally {
+    errors.close();
+    await socket.close();
+  }
+}
+
+// RemoteListener supplies full case names. Use Dart's own RegExp semantics and
+// remove empty branches before the host can schedule their group hooks.
+dynamic selectCases(dynamic event, bool Function(String) matches) {
+  if (event is List && event.length == 2 && event[0] == 0) {
+    final message = event[1];
+    if (message is Map && message['type'] == 'success') {
+      filterGroup(message['root'] as Map, matches);
+    }
+  }
+  return event;
+}
+
+bool filterGroup(Map group, bool Function(String) matches) {
+  final entries = group['entries'] as List;
+  entries.retainWhere(
+    (entry) => entry['type'] == 'group'
+        ? filterGroup(entry as Map, matches)
+        : matches(entry['name'] as String),
+  );
+  return entries.isNotEmpty;
+}
+"#
+
+fn dart_string(value: str) -> str {
+    std.json.encode(value).replace("$$", "\\$$")
+}
+
+fn file_uri(path: str) -> str { dart_string(flux.file_uri(path)) }
+
+pub fn probe_source(config: str) -> str {
+    let imports = r#"import 'dart:ffi' as ffi;
+import 'dart:ui' as ui;
+import 'package:test_api/scaffolding.dart' as fixtures;
+import 'probe_marker.dart';"#
+    let body = r#"void runSuite() {
+  var attempts = 0;
+  fixtures.test('Flux SDK probe ABI ${ffi.Abi.current()}', () {
+    var asserts = false;
+    assert(asserts = true);
+    if (!probeReady || !asserts || ui.PlatformDispatcher.instance.views.isEmpty) {
+      throw StateError('SDK probe did not execute the updated Flutter kernel with asserts');
+    }
+    if (++attempts == 1) throw StateError('SDK probe checks case retry');
+  }, testOn: 'vm', retry: 1);
+  fixtures.test('Flux SDK probe browser', () => throw StateError('SDK probe ran a browser case'), testOn: 'browser');
+  fixtures.test('Unselected SDK probe', () => throw StateError('SDK probe ignored a name filter'));
+}"#
+    let source = TEMPLATE.replace("FLUX_PACKAGE_CONFIG", file_uri(config)).replace("// FLUX_IMPORTS", imports)
+    "$source\n$body\n"
+}
+
+pub fn bootstrap(packages: str, suites: Vec<str>, configs: Vec<str>, update: bool) -> str {
+    let imports = "import 'package:flutter_test/flutter_test.dart';\n"
+    let body = "Future<void> runSuite() async {\n  final path = Platform.environment['FLUX_TEST_SUITE']!;\n  goldenFileComparator = LocalFileComparator(Uri.file(path));\n  autoUpdateGoldenFiles = $update;\n  switch (path) {\n"
+    let ids = Map.new<str, u64>()
+    for i in 0..suites.len() {
+        imports.push("import ${file_uri(suites[i])} as suite$i;\n")
+        body.push("    case ${dart_string(suites[i])}:\n")
+        let config = configs[i]
+        if !config.is_empty() {
+            let id = ids.get(config) ?? ids.len()
+            if id == ids.len() {
+                ids.insert(config.clone(), id)
+                imports.push("import ${file_uri(config)} as config$id;\n")
+            }
+            body.push("      await config$id.testExecutable(() async {\n  ")
+        }
+        body.push("      await Future(suite$i.main);\n")
+        if !config.is_empty() { body.push("      });\n") }
+        body.push("      return;\n")
+    }
+    body.push("    default: throw StateError('Unknown Test Suite: $$path');\n  }\n}\n")
+    let source = TEMPLATE.replace("FLUX_PACKAGE_CONFIG", file_uri(packages)).replace("// FLUX_IMPORTS", imports)
+    source.push("\n")
+    source.push(body)
+    source
+}

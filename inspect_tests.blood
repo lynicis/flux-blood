@@ -1,0 +1,87 @@
+namespace flux.inspect
+
+test "deps emits missing and cyclic nodes without suppressing independent branches" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.Fs.write_atomic("/a/pubspec.yaml", "name: a\ndependencies:\n  b: any\n  missing: any\ndev_dependencies:\n  ignored: any\n")?
+        std.sys.Fs.write_atomic("/b/pubspec.yaml", "name: b\ndependencies:\n  a: any\n")?
+        let deps: Vec<flux.Dependency> = [flux.Dependency { name: "a" }, flux.Dependency { name: "b", dev: true }]
+        let locked: Vec<flux.Package> = [
+            flux.Package { dep: flux.Dependency { name: "a" }, manifest: flux.Manifest { name: "a", version: "1.0.0" }, dir: "/a" },
+            flux.Package { dep: flux.Dependency { name: "b" }, manifest: flux.Manifest { name: "b", version: "2.0.0" }, dir: "/b" },
+        ]
+        let project = flux.Project { root: "/root", cache: "/cache", dart: "3.0.0", manifest: flux.Manifest { name: "root", deps }, locked }
+        let graph = dependency_graph(project)?
+        assert format_deps(project.manifest.deps, graph, false, false) == "dependencies:\n  a 1.0.0\n    b 2.0.0\n      a (circular)\n    missing (not installed)\n"
+        let doc = std.json.Doc.parse(format_deps(project.manifest.deps, graph, true, true))?
+        let a = doc.root().get("dependencies").unwrap_or(doc.root()).get("a").unwrap_or(doc.root())
+        let children = a.get("dependencies").unwrap_or(doc.root())
+        assert children.get("missing").unwrap_or(doc.root()).encode() == "{\"version\":null}"
+        let circle = children.get("b").unwrap_or(doc.root()).get("dependencies").unwrap_or(doc.root()).get("a").unwrap_or(doc.root())
+        assert circle.encode() == "{\"circular\":true,\"version\":\"1.0.0\"}"
+        let dev = doc.root().get("devDependencies").unwrap_or(doc.root()).get("b").unwrap_or(doc.root())
+        assert dev.get("version").unwrap_or(doc.root()).as_str() == .Some("2.0.0")
+        assert dev.get("circular").is_none()
+    }
+}
+
+test "inspection selects the newest eligible stable independently of latest metadata" {
+    let raw = "{\"name\":\"demo\",\"latest\":{\"pubspec\":{\"description\":\"Registry description\",\"homepage\":\"https://example.com\"}},\"versions\":[{\"version\":\"1.4.0\",\"archive_url\":\"https://example.com/demo\",\"pubspec\":{\"name\":\"demo\",\"environment\":{\"sdk\":\"^3.0.0\"}}},{\"version\":\"2.0.0\",\"archive_url\":\"https://example.com/demo\",\"pubspec\":{\"name\":\"demo\",\"environment\":{\"sdk\":\"^4.0.0\"}}},{\"version\":\"2.1.0\",\"archive_url\":\"https://example.com/demo\",\"retracted\":true,\"pubspec\":{\"name\":\"demo\",\"environment\":{\"sdk\":\"^3.0.0\"}}},{\"version\":\"2.2.0-beta.1\",\"archive_url\":\"https://example.com/demo\",\"pubspec\":{\"name\":\"demo\",\"environment\":{\"sdk\":\"^3.0.0\"}}}]}"
+    let meta = parse_metadata(raw, true)?
+    assert meta.versions[meta.latest.unwrap_or(0)].version == "2.0.0"
+    assert upgradable(meta, "any", "3.5.0", "")? == .Some("1.4.0")
+    assert upgradable(meta, "^2.0.0", "3.5.0", "")? == .Some("2.2.0-beta.1")
+    let text = format_info(meta, false)?
+    assert text == "demo 2.0.0\nRegistry description\nHomepage: https://example.com\nDart SDK: >=4.0.0 <5.0.0\nVersions: 2.2.0-beta.1, 2.1.0, 2.0.0, 1.4.0\n"
+    let doc = std.json.Doc.parse(format_info(meta, true)?)?
+    assert doc.root().get("repository").unwrap_or(doc.root()).encode() == "null"
+    assert doc.root().get("environment").unwrap_or(doc.root()).encode() == "{\"flutter\":null,\"sdk\":\">=4.0.0 <5.0.0\"}"
+}
+
+test "search preserves ranking, form-encodes the query, and keeps unresolvable results" {
+    assert search_url("dart + tools* & 😺") == "https://pub.dev/api/search?q=dart+%2B+tools*+%26+%F0%9F%98%BA"
+    let names = search_names("{\"packages\":[{\"package\":\"second\"},{\"package\":4},{\"package\":\"first\"},{\"package\":\"extra\"}]}", 2)?
+    assert names[0] == "second" && names[1] == "first"
+    let rows: Vec<SearchRow> = [SearchRow { name: names[0].clone() }, SearchRow { name: names[1].clone(), version: .Some("1.0.0"), description: .Some("Text") }]
+    assert format_search("dart", rows, false) == "second \nfirst 1.0.0 — Text\n"
+    let doc = std.json.Doc.parse(format_search("dart", rows, true))?
+    assert doc.root().at(0).unwrap_or(doc.root()).encode() == "{\"description\":null,\"name\":\"second\",\"version\":null}"
+}
+
+test "inspection keeps option-looking operands following the separator" {
+    let options = inspect_options("search", ["--json", "--limit", "2", "--", "--json", "--limit"])
+    assert options.json && options.limit == 2
+    assert std.text.join(options.operands, " ") == "--json --limit"
+    let info = inspect_options("info", ["--", "--json"])
+    assert !info.json && info.operands[0] == "--json"
+}
+
+test "outdated distinguishes uninstalled packages from unupgradable versions" {
+    let rows: Vec<OutdatedRow> = [OutdatedRow { name: "long_package", current: "—", latest: "1.0.0" }]
+    // Rows leave the latest column unpadded: Rust's Version Display ignores width, unlike the header.
+    assert format_outdated(rows, false) == "Package       Current     Upgradable  Latest    \nlong_package  —           —           1.0.0\n"
+    assert !format_outdated(rows, false).ends_with("1.0.0     \n")
+    let doc = std.json.Doc.parse(format_outdated(rows, true))?
+    assert doc.root().at(0).unwrap_or(doc.root()).encode() == "{\"current\":\"—\",\"latest\":\"1.0.0\",\"name\":\"long_package\",\"upgradable\":null}"
+}
+
+test "info keeps a retracted fallback but hides an invalid full pubspec" {
+    let raw = r#"{"name":"old","versions":[{"version":"1.0.0","retracted":true,"archive_url":"/old.tar.gz","pubspec":{"name":"old","environment":{"sdk":"^3.0.0"},"dependencies":[]}}]}"#
+    let info = parse_metadata(raw, true)?
+    assert format_info(info, false)? == "old 1.0.0\nVersions: 1.0.0\n"
+    let doc = std.json.Doc.parse(format_info(info, true)?)?
+    assert doc.root().get("environment").unwrap_or(doc.root()).is_null()
+    assert upgradable(info, "any", "3.5.0", "")?.is_none()
+}
+
+test "metadata distinguishes invalid environments from an empty version list" {
+    let invalid = r#"{"name":"bad","versions":[{"version":"1.0.0","archive_url":"/bad.tar.gz","pubspec":{"name":"bad","environment":[]}}]}"#
+    assert try { let _ = parse_metadata(invalid, true)?; false } catch {
+        flux.Error { message, .. } => message == "no usable versions of `bad`: `environment` must be a mapping",
+    }
+    let empty = parse_metadata(r#"{"name":"new","versions":[]}"#, true)?
+    assert try { let _ = format_info(empty, false)?; false } catch {
+        flux.Error { message, .. } => message == "package `new` has no published versions",
+    }
+}

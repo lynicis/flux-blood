@@ -1,0 +1,139 @@
+namespace flux.kernel
+
+pub struct Failures {
+    runnable: Vec<str> = [], broken: Vec<str> = [], messages: Vec<str> = [],
+    decisions: Vec<str> = [], recoveries: u64 = 0, daemon_used: bool = false,
+}
+
+pub fn dispose(move kernel: Option<Kernel>) needs { std.sys.Fs } {
+    match move kernel { .Some(value) => release(move value), .None => () }
+}
+
+pub fn report(failures: Failures, mut log: flux.evidence.Log) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    log.report.recoveries = failures.recoveries
+    for decision in failures.decisions { log.cache("kernel", decision) }
+    for message in failures.messages { std.sys.Stdio.eprintln("error: $message") }
+    for path in failures.broken {
+        log.report.uncompiled.push(path.clone())
+        std.sys.Stdio.write_out("$path: suite error (failed to compile)\n")?
+    }
+}
+
+fn dispatch_line(source: str, line: u64, suites: Vec<str>) -> Option<str> {
+    let lines = source.split("\n")
+    if line == 0 || line > lines.len() { return .None }
+    let call = lines[line - 1].trim()
+    for i in 0..suites.len() {
+        if call == "await Future(suite$i.main);" { return .Some(suites[i].clone()) }
+    }
+    .None
+}
+
+fn attributed(root: str, suites: Vec<str>, source: str, message: str) -> Set<str> needs { std.sys.Fs } {
+    let errors = Set.new<str>()
+    if !message.starts_with("frontend_server reported ") { return errors }
+    let lines = message.split("\n")
+    let i = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if line.starts_with("Error:") { return Set.new() }
+        let end = line.find(": ") ?? continue
+        let detail = line[end+2..line.len()]
+        let fatal = detail.starts_with("Error:")
+        if !fatal && !detail.starts_with("Context:") && !detail.starts_with("Warning:") && !detail.starts_with("Info:") { continue }
+        if i + 1 < lines.len() {
+            let underline = lines[i+1].trim()
+            if !underline.is_empty() && underline.replace("^", "").is_empty() { i += 2 }
+        }
+        if !fatal { continue }
+        let at = end
+        let number = 0u64
+        for _ in 0..2 {
+            let sep = std.text.rfind(line[0..at], ":") ?? break
+            number = std.num.parse_u64(line[sep+1..at]) ?? break
+            at = sep
+        }
+        let uri = line[0..at]
+        let path = if std.os.target() == .Windows && std.path.OsPath.from_str(uri).is_absolute() { uri.clone() }
+            else { flux.admission.local_path(root, uri) ?? return Set.new() }
+        let real = std.sys.Fs.resolve(path) ?? path.clone()
+        if real.starts_with("$root/test/") { let _ = errors.insert(real) }
+        else if real.starts_with("$root/.dart_tool/flux_test/kernels/") && real.ends_with("/bootstrap.dart") {
+            if (std.sys.Fs.read_text(real) ?? "") != source { return Set.new() }
+            let _ = errors.insert(dispatch_line(source, number, suites) ?? return Set.new())
+        } else { return Set.new() }
+    }
+    errors
+}
+
+fn subset(req: Request, indices: Vec<u64>, update: bool, label: str) -> Request needs { std.sys.Fs } fails { std.sys.IoError } {
+    let suites = Vec.new<str>()
+    let configs = Vec.new<str>()
+    for i in indices { suites.push(req.suites[i].clone()); configs.push(req.configs[i].clone()) }
+    let source = flux.worker.bootstrap("${req.root}/.dart_tool/package_config.json", suites, configs, update)
+    let workspace = "${req.workspace}/$label"
+    std.sys.Fs.make_dir_all(workspace)?
+    Request { sdk: req.sdk.clone(), root: req.root.clone(), workspace, source, suites, configs,
+        defines: req.defines.clone(), refresh: req.refresh, verbose: req.verbose, daemon: req.daemon }
+}
+
+// Only test-owned diagnostics allow another compiler attempt. A shared helper may affect either half.
+fn compile(req: Request, mut failures: Failures) -> Kernel from {}
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let decision = if req.refresh { "refresh" } else { "miss" }
+    errdefer failures.decisions.push(decision.clone())
+    let kernel = prepare(req, mut failures)?
+    failures.decisions.push(if kernel.source == "disk" { "hit" } else { decision })
+    if kernel.source.starts_with("daemon") { failures.daemon_used = true }
+    move kernel
+}
+
+pub fn runnable(req: Request, update: bool, mut failures: Failures) -> Option<Kernel> from {}
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let sources = try {
+        let kernel = compile(req, mut failures)?
+        for suite in req.suites { failures.runnable.push(suite.clone()) }
+        return .Some(move kernel)
+    } catch {
+        flux.Error { message, code } => {
+            let found = attributed(req.root, req.suites, req.source, message)
+            if found.is_empty() { fail flux.Error { message, code } }
+            if !failures.messages.contains(message) { failures.messages.push(message) }
+            found
+        },
+        _ => ?,
+    }
+    let remaining = Vec.new<u64>()
+    for i in 0..req.suites.len() {
+        let path = req.suites[i]
+        if req.suites.len() == 1 || sources.contains(path) { failures.broken.push(flux.evidence.relative(req.root, path)) }
+        else { remaining.push(i) }
+    }
+    if remaining.is_empty() { return .None }
+    if remaining.len() < req.suites.len() {
+        let batch = subset(req, remaining, update, "remaining")?
+        return runnable(batch, update, mut failures)?
+    }
+    let left = Vec.new<u64>()
+    let right = Vec.new<u64>()
+    let offset = failures.runnable.len()
+    for i in remaining { if i < remaining.len() / 2 { left.push(i) } else { right.push(i) } }
+    let a = subset(req, left, update, "left")?
+    let b = subset(req, right, update, "right")?
+    let first = runnable(a, update, mut failures)?
+    let second = try { runnable(b, update, mut failures)? } catch { err => { dispose(move first); fail err } }
+    if first.is_none() { dispose(move first); return move second }
+    if second.is_none() { dispose(move second); return move first }
+    dispose(move first)
+    dispose(move second)
+    let healthy = Vec.new<u64>()
+    let pos = offset
+    for i in remaining {
+        if pos < failures.runnable.len() && failures.runnable[pos] == req.suites[i] { healthy.push(i); pos += 1 }
+    }
+    let combined = subset(req, healthy, update, "combined")?
+    .Some(compile(combined, mut failures)?)
+}

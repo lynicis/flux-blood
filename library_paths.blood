@@ -1,0 +1,87 @@
+namespace flux.dart
+
+struct PackageLocation { root: str, lib: str }
+struct Packages { base: str, entries: Map<str, PackageLocation> }
+
+fn loader_error(message: str) -> flux.Error { flux.Error { message: message.clone() } }
+
+fn package_table(base: str, data: str) -> Packages fails { flux.Error } {
+    let path = std.path.join(base, "package_config.json")
+    let entries = Map.new<str, PackageLocation>()
+    try {
+        let doc = std.json.Cursor.new(data)
+        if doc.field("configVersion")?.as_u64()? != 2 { fail loader_error("$path: only package configuration version 2 is supported") }
+        let packages = doc.field("packages")?
+        while packages.next_elem()? is .Some(item) {
+            let name = item.field("name")?.as_str()?
+            if entries.contains(name) { fail loader_error("$path: duplicate package `$name`") }
+            let root = item.field("rootUri")?.as_str()?
+            let lib = item.str_or("packageUri", "")?
+            entries.insert(name, PackageLocation { root, lib })
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            let line = 1u64
+            for i in 0..at { if data.byte(i) == 10 { line += 1 } }
+            fail flux.syntax.diagnostic(path, line, "expected $expected")
+        },
+        _ => ?,
+    }
+    Packages { base: base.clone(), entries }
+}
+
+fn checked_uri(uri: str, relative: bool) fails { flux.Error } {
+    let lower = std.text.ascii_lower_str(uri)
+    if uri.trim() != uri || uri.contains("\\") || uri.contains("?") || uri.contains("#") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        fail loader_error("unsupported file URI `$uri`")
+    }
+    for i in 0..uri.len() {
+        let b = uri.byte(i)
+        if b < 32 || b == 127 || (b == 194 && i + 1 < uri.len() && uri.byte(i+1) < 160)
+            || (b == '%' && (i + 2 >= uri.len() || !std.text.is_ascii_hexdigit(uri.byte(i+1)) || !std.text.is_ascii_hexdigit(uri.byte(i+2)))) {
+            fail loader_error("unsupported file URI `$uri`")
+        }
+    }
+    if relative && (uri.starts_with("/") || uri.contains(":")) { fail loader_error("unsupported relative file URI `$uri`") }
+}
+
+fn directory(base: str, uri: str) -> str fails { flux.Error } {
+    checked_uri(uri, false)?
+    if uri.starts_with("file://") && !uri.starts_with("file:///") && !uri.starts_with("file://localhost/") {
+        fail loader_error("unsupported package directory URI `$uri`; expected a local file directory")
+    }
+    flux.admission.local_path(base, uri) ?? fail loader_error("unsupported package directory URI `$uri`; expected a local file directory")
+}
+
+fn inside(path: str, base: str) -> bool {
+    let delta = std.path.relative(base, path).replace("\\", "/")
+    delta != ".." && !delta.starts_with("../") && !std.path.OsPath.from_str(delta).is_absolute()
+}
+
+fn resolve(packages: Packages, from: str, uri: str) -> str fails { flux.Error } {
+    let path = if uri.starts_with("package:") {
+        let end = uri.find("/") ?? fail loader_error("expected package:name/path.dart")
+        let name = uri[8..end]
+        let .Some(entry) = packages.entries.get_view(name) else { fail loader_error("unknown package `$name`") }
+        let root = directory(packages.base, entry.root)?
+        checked_uri(entry.lib, true)?
+        let lib = directory(root, entry.lib)?
+        if !inside(lib, root) { fail loader_error("packageUri must stay within rootUri") }
+        let suffix = uri[end+1..uri.len()]
+        checked_uri(suffix, true)?
+        let file = directory(lib, suffix)?
+        if !inside(file, lib) { fail loader_error("package import must stay within packageUri") }
+        file
+    } else {
+        checked_uri(uri, true)?
+        if std.text.ascii_lower_str(uri).replace("%2e", ".").split("/").contains("..") {
+            fail loader_error("parent segments in relative import URIs are unsupported")
+        }
+        let dir = std.path.parent(from) ?? fail loader_error("invalid file path $from")
+        directory(dir, uri)?
+    }
+    if !path.ends_with(".dart") || uri.ends_with("/") || (std.path.file_name(path) ?? "") == ".dart" {
+        fail loader_error("expected a .dart source file, got `${flux.file_uri(path)}`")
+    }
+    path
+}

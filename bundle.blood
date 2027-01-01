@@ -1,0 +1,425 @@
+namespace flux.bundle
+
+pub linear struct Bundle {
+    pub assets: str
+    pub font_config: str
+    pub prepared: flux.hooks.Prepared
+    pub cache: str
+    pub storage: str
+    pub phases_us: Map<str, u64>
+    priv pin: std.os.Fd
+    priv dir: str
+    priv cache_root: str
+    priv private: bool
+}
+
+const VERSION: u64 = 1
+const GENERATION: str = "generation-"
+
+@derive(std.Json)
+struct Entry { input: str, content: str }
+
+@derive(std.Json)
+struct CacheManifest { version: u64, entries: Map<str, Entry> }
+
+pub fn release(move bundle: Bundle) needs { std.sys.Fs } {
+    let Bundle { pin, dir, cache_root, private, prepared, .. } = move bundle
+    std.sys.Fs.close_quiet(move pin)
+    flux.hooks.release(move prepared)
+    if private {
+        std.sys.Fs.remove_tree(dir) ?? ()
+        return
+    }
+    if !cache_root.is_empty() { try_reap(cache_root) }
+}
+
+fn generation_name(name: str) -> bool {
+    if !name.starts_with(GENERATION) { return false }
+    let suffix = name[GENERATION.len()..name.len()]
+    if suffix.is_empty() { return false }
+    for i in 0..suffix.len() {
+        let byte = suffix.byte(i)
+        if !std.text.is_ascii_alpha(byte) && !std.text.is_ascii_digit(byte) { return false }
+    }
+    true
+}
+
+pub fn hash_file(path: str) -> str needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let sha = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        flux.cancel.check()?
+        let count = std.sys.Fs.read_some(fd, mut buf)?
+        if count == 0 { break }
+        sha.update(buf.view_of())
+        buf.clear()
+    }
+    std.enc.hex_32(sha.finish())
+}
+
+fn bytes_digest(bytes: [u8]) -> str {
+    let sha = std.crypto.Sha256.new()
+    sha.update(bytes)
+    std.enc.hex_32(sha.finish())
+}
+
+fn text_digest(text: str) -> str { bytes_digest(std.bytes.of_str(text)) }
+
+pub fn writer(cache: str) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache)?
+    let fd = std.sys.Fs.open("$cache/writer.lock", .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let deadline = std.sys.Clock.now() + 120000000000
+    loop {
+        flux.cancel.check()?
+        if std.sys.Clock.now() >= deadline { fail error("timed out waiting for the Flutter Test Bundle cache writer lock") }
+        try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; break } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.sys.Clock.sleep(std.time.millis(10)),
+            _ => ?,
+        }
+    }
+    fd
+}
+
+pub fn pin_acquire(cache: str, dir: str) -> std.os.Fd needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let fd = try { std.sys.Fs.open("$dir/pin.lock", .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail error("bundle generation pin is missing"),
+        _ => ?,
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .SharedNonBlocking)? } catch { std.sys.IoError { .. } => fail error("bundle generation pin is busy") }
+    fd
+}
+
+pub fn new_generation(cache: str) -> str needs { std.sys.Fs, std.sys.Random } fails { flux.Error, std.sys.IoError } {
+    let nonce = std.sys.Random.bytes(6) ?? fail error("creating Flutter Test Bundle generation")
+    let dir = "$cache/$GENERATION${std.enc.hex_str(nonce)}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    errdefer std.sys.Fs.remove_tree(dir) ?? ()
+    let pin = std.sys.Fs.open("$dir/pin.lock", .CreateNew)?
+    std.sys.Fs.close_quiet(move pin)
+    dir
+}
+
+pub fn current_path(cache: str) -> Option<str> needs { std.sys.Fs } {
+    let name: Option<str> = try { .Some(std.sys.Fs.read_text("$cache/current")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(name) = name else { return .None }
+    if !generation_name(name) { return .None }
+    let dir = "$cache/$name"
+    let info: Option<std.sys.Stat> = try { opt_lstat(dir)? } catch { std.sys.IoError { .. } => .None }
+    if info is .Some(entry) && entry.kind == .Dir { return .Some(dir) }
+    .None
+}
+
+pub fn publish(cache: str, dir: str) needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let name = dir[cache.len() + 1..dir.len()]
+    flux.cancel.check()?
+    std.sys.Fs.write_atomic("$cache/current", std.bytes.of_str(name))?
+    reap(cache)
+}
+
+fn reap(cache: str) needs { std.sys.Fs } {
+    let current = current_path(cache)
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(cache)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(entries) = entries else { return }
+    for entry in entries {
+        if entry.kind != .Dir || !generation_name(entry.name) { continue }
+        let path = "$cache/${entry.name}"
+        if current is .Some(active) && active == path { continue }
+        let pin: Option<std.os.Fd> = try { .Some(std.sys.Fs.open("$path/pin.lock", .ReadNonBlockNoFollow)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(pin) = pin else { continue }
+        let free = try { std.sys.Fs.lock(pin, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if free { std.sys.Fs.remove_tree(path) ?? () }
+        std.sys.Fs.close_quiet(move pin)
+    }
+}
+
+pub fn try_reap(cache: str) needs { std.sys.Fs } {
+    let lock: Option<std.os.Fd> = try { .Some(std.sys.Fs.open("$cache/writer.lock", .ReadWriteCreate)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(lock) = lock else { return }
+    let free = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if free { reap(cache) }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+fn output_files(dir: str) -> Option<Set<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = Set.new<str>()
+    if opt_lstat("$dir/fonts.conf")? is .Some(info) && info.kind == .File { result.insert("fonts.conf") }
+    let pending: Vec<str> = ["bundle"]
+    while !pending.is_empty() {
+        let rel = pending.pop() ?? break
+        let info = opt_lstat("$dir/$rel")?
+        let .Some(info) = info else { continue }
+        if info.kind != .Dir { continue }
+        let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list("$dir/$rel")?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(listed) = listed else { return .None }
+        for entry in listed {
+            let child = "$rel/${entry.name}"
+            match entry.kind {
+                .Dir => pending.push(child),
+                // Include unexpected entries in the count, but never open them.
+                .File => result.insert(child),
+                _ => return .None,
+            }
+        }
+    }
+    .Some(result)
+}
+
+enum Decision {
+    Hit { dir: str, pin: std.os.Fd },
+    Rebuild { reusable: Map<str, Entry>, previous: Option<str> },
+}
+
+fn decide(cache: str, outputs: Map<str, Output>, inputs: Map<str, Option<str>>) -> Decision
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let dir = current_path(cache) ?? return .Rebuild { reusable: Map.new<str, Entry>(), previous: .None }
+    let manifest: Option<CacheManifest> = try {
+        .Some(std.json.decode<CacheManifest>(std.sys.Fs.read_text("$dir/manifest.json")?)?)
+    } catch {
+        std.json.Bad { .. } | std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(manifest) = manifest else { return .Rebuild { reusable: Map.new<str, Entry>(), previous: .Some(dir) } }
+    if manifest.version != VERSION { return .Rebuild { reusable: Map.new<str, Entry>(), previous: .Some(dir) } }
+    let files = output_files(dir)?
+    let .Some(files) = files else { return .Rebuild { reusable: Map.new<str, Entry>(), previous: .None } }
+    let reusable = Map.new<str, Entry>()
+    for key in manifest.entries.keys_view() {
+        flux.cancel.check()?
+        let record = manifest.entries.get(key) ?? continue
+        let input_match = match inputs.get_view(key) { .Some(.Some(found)) => found == record.input, _ => false }
+        let exempt = match outputs.get_view(key) {
+            .Some(.Notices { .. }) => true,
+            .Some(.Shader { .. }) => true,
+            _ => record.content == record.input,
+        }
+        if !input_match || !exempt || !files.contains(key) { continue }
+        if hash_file("$dir/$key")? == record.content { reusable.insert(key.clone(), record.clone()) }
+    }
+    let exact = files.len() == inputs.len() && manifest.entries.len() == inputs.len() && reusable.len() == inputs.len()
+    if exact {
+        let pin: Option<std.os.Fd> = try { .Some(pin_acquire(cache, dir)?) } catch { flux.Error { .. } => .None, std.sys.IoError { .. } => .None }
+        match move pin {
+            .Some(fd) => return .Hit { dir: dir.clone(), pin: fd },
+            .None => (),
+        }
+    }
+    .Rebuild { reusable, previous: .Some(dir) }
+}
+
+fn rebuild(gen: str, outputs: Map<str, Output>, inputs: Map<str, Option<str>>, reusable: Map<str, Entry>, previous: Option<str>) -> Map<str, Entry>
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let entries = Map.new<str, Entry>()
+    for key in outputs.keys_view() {
+        flux.cancel.check()?
+        let dest = "$gen/$key"
+        let parent = std.path.parent(dest) ?? fail error("asset output has no parent")
+        std.sys.Fs.make_dir_all(parent)?
+        if reusable.contains(key) && previous is .Some(old) {
+            // Shaders were compiled into the generation while fingerprinting;
+            // a reusable record replaces the fresh output with the previous one.
+            if outputs.get_view(key) is .Some(.Shader { .. }) { std.sys.Fs.remove(dest) ?? () }
+            if std.sys.Fs.exists(dest)? { fail error("conflicting Test Bundle output $key") }
+            let source = "$old/$key"
+            try { std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(dest))? } catch {
+                std.sys.IoError { .. } => { let _ = std.sys.Fs.copy_file(source, dest)? },
+            }
+            let record = reusable.get(key) ?? fail error("conflicting Test Bundle output $key")
+            entries.insert(key.clone(), record)
+            continue
+        }
+        let out = outputs.get(key) ?? fail error("missing Test Bundle output $key")
+        match out {
+            .Shader { .. } => {
+                // Compiled into the generation while fingerprinting inputs.
+                if !(opt_stat(dest)? is .Some(info) && info.kind == .File) { fail error("shader output is missing for $key") }
+                let found = inputs.get_view(key) ?? continue
+                let .Some(input) = found else { continue }
+                entries.insert(key.clone(), Entry { input: input.clone(), content: hash_file(dest)? })
+            },
+            .File { path } => {
+                if std.sys.Fs.exists(dest)? { fail error("conflicting Test Bundle output $key") }
+                std.sys.Fs.copy_file(path, dest)?
+                let content = hash_file(dest)?
+                let found = inputs.get_view(key) ?? fail error("missing input fingerprint for $key")
+                let .Some(input) = found else { fail error("missing input fingerprint for $key") }
+                if content != input { fail error("asset changed while building $key") }
+                entries.insert(key.clone(), Entry { input: input.clone(), content })
+            },
+            .Bytes { bytes } => {
+                if std.sys.Fs.exists(dest)? { fail error("conflicting Test Bundle output $key") }
+                std.sys.Fs.write(dest, bytes)?
+                let content = hash_file(dest)?
+                let found = inputs.get_view(key) ?? fail error("missing input fingerprint for $key")
+                let .Some(input) = found else { fail error("missing input fingerprint for $key") }
+                if content != input { fail error("asset changed while building $key") }
+                entries.insert(key.clone(), Entry { input: input.clone(), content })
+            },
+            .Notices { text } => {
+                if std.sys.Fs.exists(dest)? { fail error("conflicting Test Bundle output $key") }
+                let compressed = std.compress.gzip.compress_level(std.bytes.of_str(text), 9u8)
+                std.sys.Fs.write(dest, compressed)?
+                let found = inputs.get_view(key) ?? fail error("missing input fingerprint for $key")
+                let .Some(input) = found else { fail error("missing input fingerprint for $key") }
+                entries.insert(key.clone(), Entry { input: input.clone(), content: hash_file(dest)? })
+            },
+        }
+    }
+    entries
+}
+
+fn fingerprint_inputs(deps: Vec<str>) -> str needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let unique = Set.new<str>()
+    for dep in deps { unique.insert(dep.clone()) }
+    let sorted = Vec.new<str>()
+    for dep in unique.items_view() { sorted.push(dep.clone()) }
+    sorted.sort()
+    let sha = std.crypto.Sha256.new()
+    for dep in sorted {
+        sha.update(std.bytes.of_str(std.text.show(dep.len())))
+        sha.update(std.bytes.of_str(":"))
+        sha.update(std.bytes.of_str(dep))
+        match opt_stat(dep)? {
+            .Some(info) if info.kind == .File => sha.update(std.bytes.of_str(hash_file(dep)?)),
+            _ => sha.update(std.bytes.of_str("<missing>")),
+        }
+        sha.update(std.bytes.of_str(";"))
+    }
+    std.enc.hex_32(sha.finish())
+}
+
+pub fn prepare(root: str, sdk: flux.probe.Sdk, closure: Map<str, str>, workspace: str, flavor: str, refresh: bool, verbose: bool) -> Bundle
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let state = "${root}/.dart_tool/flux_test"
+    let sha = std.crypto.Sha256.new()
+    sha.update(std.bytes.of_str("flux-blood-bundle-1"))
+    sha.update(std.bytes.of_str(std.text.show(sdk.root.len())))
+    sha.update(std.bytes.of_str(":"))
+    sha.update(std.bytes.of_str(sdk.root))
+    sha.update(std.bytes.of_str(std.text.show(flavor.len())))
+    sha.update(std.bytes.of_str(":"))
+    sha.update(std.bytes.of_str(flavor))
+    let cache = "$state/bundles/assets/${std.enc.hex_32(sha.finish())}"
+    let lock = writer(cache)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let inv = discover(root, sdk.root, closure, flavor)?
+    // Shader tool incompatibility must be known before any build hook can run.
+    let shader_identity: Option<str> = .None
+    let has_shader = false
+    for key in inv.files.keys_view() {
+        if inv.files.get_view(key) is .Some(entry) && entry.kind == .Shader { has_shader = true; break }
+    }
+    if has_shader {
+        shader_identity = .Some(flux.shaders.admit(sdk, root, refresh, verbose)?)
+    }
+    let hooks_start = std.sys.Clock.now()
+    let hook_stage = "$workspace/bundle-hooks"
+    std.sys.Fs.make_dir_all(hook_stage)?
+    let prepared = flux.hooks.prepare(root, sdk, closure, workspace, hook_stage, refresh, verbose)?
+    errdefer flux.hooks.release(move prepared)
+    let native_stage = stage_hooks(mut inv, hook_stage)?
+    let phases = Map.new<str, u64>()
+    let hooks_us = (std.sys.Clock.now() - hooks_start) / 1000
+    phases.insert("hooks", if hooks_us >= prepared.native_us { hooks_us - prepared.native_us } else { 0u64 })
+    phases.insert("native", prepared.native_us)
+    let output_map = outputs(inv.files, inv.variants, inv.fonts, inv.notices, sdk.root, native_stage)?
+    let assembly_start = std.sys.Clock.now()
+    let gen = new_generation(cache)?
+    errdefer std.sys.Fs.remove_tree(gen) ?? ()
+    let inputs = Map.new<str, Option<str>>()
+    let shader_fingerprints = Map.new<str, str>()
+    let cacheable = true
+    for key in output_map.keys_view() {
+        flux.cancel.check()?
+        let out = output_map.get_view(key) ?? fail error("missing Test Bundle output $key")
+        let found: Option<str> = match out {
+            .File { path } => .Some(hash_file(path)?),
+            .Bytes { bytes } => .Some(bytes_digest(bytes)),
+            .Notices { text } => .Some(text_digest(text)),
+            .Shader { source } => {
+                let deps = flux.shaders.inputs(sdk, root, source.clone())?
+                if deps.is_empty() { cacheable = false; .None } else {
+                    let fingerprint = fingerprint_inputs(deps)?
+                    let fingerprint = if shader_identity is .Some(identity) { text_digest("$identity:$fingerprint") } else { fingerprint }
+                    shader_fingerprints.insert(key.clone(), fingerprint.clone())
+                    .Some(fingerprint)
+                }
+            },
+        }
+        inputs.insert(key.clone(), found)
+    }
+    let decision: Decision = if refresh {
+        .Rebuild { reusable: Map.new<str, Entry>(), previous: current_path(cache) }
+    } else {
+        decide(cache, output_map, inputs)?
+    }
+    let cache_state = if refresh { "refresh" } else { "miss" }
+    match move decision {
+        .Hit { dir, pin: hit_pin } => {
+            std.sys.Fs.remove_tree(gen) ?? ()
+            if verbose { std.sys.Stdio.eprintln("flux: Flutter Test Bundle cache hit") }
+            reap(cache)
+            phases.insert("assembly", (std.sys.Clock.now() - assembly_start) / 1000)
+            Bundle {
+                assets: "$dir/bundle", font_config: "$dir/fonts.conf",
+                prepared: move prepared, cache: "hit", storage: "pinned",
+                phases_us: phases,
+                pin: move hit_pin, dir, cache_root: cache, private: false,
+            }
+        },
+        .Rebuild { reusable, previous } => {
+            for key in output_map.keys_view() {
+                let out = output_map.get_view(key) ?? continue
+                let .Shader { source } = out else { continue }
+                if reusable.contains(key) { continue }
+                let compiled_deps = flux.shaders.compile(sdk, root, source.clone(), "$gen/$key", refresh, verbose)?
+                if compiled_deps.is_empty() { cacheable = false }
+            }
+            for key in output_map.keys_view() {
+                let expected = shader_fingerprints.get_view(key) ?? continue
+                let out = output_map.get_view(key) ?? continue
+                let .Shader { source } = out else { continue }
+                let after = flux.shaders.inputs(sdk, root, source.clone())?
+                if after.is_empty() { fail error("asset changed while building \"$key\"") }
+                let fingerprint = fingerprint_inputs(after)?
+                let fingerprint = if shader_identity is .Some(identity) { text_digest("$identity:$fingerprint") } else { fingerprint }
+                if fingerprint != expected { fail error("asset changed while building \"$key\"") }
+            }
+            let entries = rebuild(gen, output_map, inputs, reusable, previous)?
+            if shader_identity is .Some(first) {
+                let again = flux.shaders.admit(sdk, root, false, verbose)?
+                if again != first { fail error("SDK shader compiler changed during Test Bundle preparation") }
+            }
+            if !cacheable {
+                if verbose {
+                    std.sys.Stdio.eprintln("flux: using private Flutter Test Bundle (shader include inputs could not be verified)")
+                }
+                phases.insert("assembly", (std.sys.Clock.now() - assembly_start) / 1000)
+                Bundle {
+                    assets: "$gen/bundle", font_config: "$gen/fonts.conf",
+                    prepared: move prepared, cache: cache_state, storage: "private",
+                    phases_us: phases,
+                    pin: move pin_acquire(cache, gen)?, dir: gen, cache_root: "", private: true,
+                }
+            } else {
+                std.sys.write_text("$gen/manifest.json", std.json.encode(CacheManifest { version: VERSION, entries }))?
+                publish(cache, gen)?
+                if verbose { std.sys.Stdio.eprintln("flux: prepared Flutter Test Bundle") }
+                phases.insert("assembly", (std.sys.Clock.now() - assembly_start) / 1000)
+                Bundle {
+                    assets: "$gen/bundle", font_config: "$gen/fonts.conf",
+                    prepared: move prepared, cache: cache_state, storage: "pinned",
+                    phases_us: phases,
+                    pin: move pin_acquire(cache, gen)?, dir: gen, cache_root: cache, private: false,
+                }
+            }
+        },
+    }
+}

@@ -1,0 +1,158 @@
+namespace flux.kernel
+
+@derive(std.Json)
+struct Dependency { path: str, sha256: str }
+@derive(std.Json)
+struct Manifest { key: str, kernel: str, dependencies: Map<str, Dependency> }
+struct Inputs { key: str, libs: Map<str, str>, artifacts: Vec<str>, owned: Set<str> }
+struct Delta { base: str = "", changed: Vec<str> = [], dependencies: Vec<str> = [] }
+
+fn error(message: str) -> flux.Error { flux.Error { message: message.clone() } }
+fn sha(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+fn digest(path: str) -> str needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    if before.kind != .File { fail error("not a regular compiler input: $path") }
+    let data = std.bytes.Bytes.with_capacity(65536)
+    let hash = std.crypto.Sha256.new()
+    while std.sys.Fs.read_some(fd, mut data)? != 0 {
+        hash.update(data.view_of())
+        data.clear()
+    }
+    if before != std.sys.Fs.lstat(path)? { fail error("compiler input changed during hashing: $path") }
+    std.enc.hex_32(hash.finish())
+}
+
+fn ancestors(mut dirs: Set<str>, path: str) {
+    let dir = path.clone()
+    while dirs.insert(dir.clone()) { dir = std.path.parent(dir) ?? break }
+}
+
+fn inputs(req: Request) -> Inputs needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let sdk = req.sdk
+    let root = req.root
+    let config = "$root/.dart_tool/package_config.json"
+    let text = std.sys.Fs.read_text(config)?
+    let artifacts: Vec<str> = [sdk.runtime.clone(), sdk.snapshot.clone(), "${sdk.patched}/platform_strong.dill", "${sdk.patched}/vm_outline_strong.dill",
+        "${sdk.root}/bin/cache/flutter.version.json", "${sdk.root}/bin/cache/dart-sdk/version", "$root/pubspec.yaml", config.clone()]
+    let hash = std.crypto.Sha256.new()
+    hash.update("flux-blood-kernel-1:${sha(root)}:${sha(sdk.root)}:${sha(req.source)}:${sha(text)}")
+    for file in artifacts { hash.update(digest(std.sys.Fs.resolve(file)?)?) }
+    let flags = Map.new<str, str>()
+    for flag in sdk.defines { flags.insert(flag.split("=")[0].clone(), flag.clone()) }
+    for flag in req.defines { flags.insert(flag.split("=")[0].clone(), flag.clone()) }
+    let sorted = Vec.new<str>()
+    for flag in flags.values_view() { sorted.push(flag.clone()) }
+    sorted.sort()
+    hash.update(std.json.encode(sorted))
+    let libs = Map.new<str, str>()
+    let owned = Set.new<str>()
+    ancestors(mut owned, root)
+    ancestors(mut owned, sdk.root)
+    try {
+        let rows = std.json.Cursor.new(text).field("packages")?
+        while rows.next_elem()? is .Some(row) {
+            let name = row.field("name")?.as_str()?
+            let dir = flux.admission.local_path("$root/.dart_tool", row.field("rootUri")?.as_str()?) ?? continue
+            let lib = flux.admission.local_path(dir, row.str_or("packageUri", "")?) ?? continue
+            let real: Option<str> = try std.sys.Fs.resolve(dir)
+            if real is .Some(path) { ancestors(mut owned, path) }
+            libs.insert(name, lib)
+        }
+    } catch { std.json.Bad { .. } => fail error("invalid package configuration") }
+    Inputs { key: std.enc.hex_32(hash.finish()), libs, artifacts, owned }
+}
+
+fn resolve(libs: Map<str, str>, uri: str) -> str fails { flux.Error } {
+    if uri.starts_with("file:") { return flux.admission.local_path("", uri)? }
+    if uri.starts_with("package:") {
+        let slash: Option<u64> = try std.text.find(uri, "/")
+        if slash is .Some(at) {
+            let lib = libs.get(uri[8..at]) ?? fail error("unresolved package dependency URI")
+            return flux.admission.local_path(lib, uri[at+1..uri.len()])?
+        }
+    }
+    fail error("untracked compiler dependency URI")
+}
+
+fn decode_manifest(text: str, digest: str, key: str) -> Manifest fails { flux.Error } {
+    if sha(text) != digest { fail error("kernel manifest integrity check failed") }
+    let manifest = std.json.decode<Manifest>(text) ?? fail error("invalid kernel manifest")
+    if manifest.key != key { fail error("invalid kernel manifest identity") }
+    manifest
+}
+
+fn compare(dir: str, entry: Entry, input: Inputs, bootstrap: str) -> Delta
+    needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.lstat(dir)?.kind != .Dir || std.sys.Fs.lstat("$dir/pin")?.kind != .File { fail error("invalid kernel generation") }
+    let manifest = decode_manifest(std.sys.Fs.read_text("$dir/manifest.json")?, entry.manifest_sha256, input.key)?
+    if !manifest.dependencies.contains(flux.file_uri(bootstrap)) { fail error("missing bootstrap dependency") }
+    let kernel = "$dir/test.dill"
+    if std.sys.Fs.lstat(kernel)?.len != entry.bytes || digest(kernel)? != manifest.kernel { fail error("kernel integrity check failed") }
+    let delta = Delta { base: entry.generation.clone() }
+    for uri in manifest.dependencies.keys_view() {
+        let old = manifest.dependencies.get_view(uri) ?? fail error("missing dependency")
+        let path = std.sys.Fs.resolve(resolve(input.libs, uri)?) ?? ""
+        if old.path != path || path.is_empty() || (digest(path) ?? "") != old.sha256 { delta.changed.push(uri.clone()) }
+        delta.dependencies.push(uri.clone())
+    }
+    delta
+}
+
+fn unchanged(path: str, start: std.time.Timestamp) needs { std.sys.Fs } fails { std.sys.IoError, flux.Error } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if stat.changed >= start || stat.modified >= start { fail error("Flutter compilation inputs changed during compilation; rerun the tests") }
+}
+
+// Follow intermediate links before resolving `..`; a directory swap need not touch any file timestamp.
+fn trace(path: str, start: std.time.Timestamp, owned: Set<str>, mut checked: Set<str>, depth: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, flux.Error } {
+    if depth > 40 { fail error("too many compiler dependency links") }
+    let parent = std.path.parent(path) ?? return path.clone()
+    if parent == path || owned.contains(path) || checked.contains(path) { return path.clone() }
+    let base = trace(parent, start, owned, mut checked, depth)?
+    if path.ends_with("/..") { return std.path.parent(base) ?? base.clone() }
+    if path.ends_with("/.") { return base }
+    let name = std.path.file_name(path) ?? fail error("invalid dependency path")
+    let node = std.path.join(base, name)
+    let meta = std.sys.Fs.lstat(node)?
+    if meta.changed >= start { fail error("compiler dependency path changed: $node") }
+    if meta.kind == .Symlink {
+        let target = std.path.join(base, std.sys.Fs.read_link(node)?)
+        return trace(target, start, owned, mut checked, depth + 1)?
+    }
+    if node == path { let _ = checked.insert(node.clone()) }
+    node
+}
+
+fn snapshot(input: Inputs, compiled: flux.frontend.Compiled, req: Request, bootstrap: str, start: std.time.Timestamp) -> Option<Manifest>
+    needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let required = Set.new<str>()
+    for file in input.artifacts { unchanged(file, start)? }
+    for i in 0..req.suites.len() {
+        let file = req.suites[i]
+        unchanged(file, start)?
+        if flux.flutter.suite_configuration(req.root, file)? != req.configs[i] {
+            fail error("Flutter compilation inputs changed during compilation; rerun the tests")
+        }
+        let _ = required.insert(file.clone())
+    }
+    for file in req.configs { if !file.is_empty() { unchanged(file, start)?; let _ = required.insert(file.clone()) } }
+    unchanged(bootstrap, start)?
+    let dependencies = Map.new<str, Dependency>()
+    let checked = Set.new<str>()
+    for uri in compiled.dependencies.items_view() {
+        let original = resolve(input.libs, uri) ?? return .None
+        let path = std.sys.Fs.resolve(original)?
+        let sha256 = digest(path)?
+        unchanged(original, start)?
+        if std.sys.Fs.resolve(original)? != path { fail error("compiler dependency moved during compilation") }
+        if original != bootstrap && (trace(original, start, input.owned, mut checked, 0) ?? "") != path { return .None }
+        let _ = required.remove(path)
+        dependencies.insert(uri.clone(), Dependency { path, sha256 })
+    }
+    if !required.is_empty() || std.sys.Fs.lstat(compiled.kernel)?.len > MAX_BYTES { return .None }
+    .Some(Manifest { key: input.key.clone(), kernel: digest(compiled.kernel)?, dependencies })
+}

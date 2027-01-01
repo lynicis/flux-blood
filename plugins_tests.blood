@@ -1,0 +1,64 @@
+namespace flux.plugins
+
+test "only a host Dart plugin requires checking the complete plugin graph" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-plugins")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let closure = Map.new<str, str>()
+        closure.insert("example", root.clone())
+        closure.insert("example_impl", "$root/impl")
+        std.sys.Fs.make_dir_all("$root/impl")?
+        let host = match std.os.target() { .Windows => "windows", .MacOs => "macos", _ => "linux" }
+        std.sys.write_text("$root/pubspec.yaml", "flutter: {plugin: invalid}\n")?
+        std.sys.write_text("$root/impl/pubspec.yaml", "flutter: {plugin: {platforms: {android: {dartPluginClass: Mobile}}}}\n")?
+        assert !validate(closure)?
+        std.sys.write_text("$root/impl/pubspec.yaml", "flutter:\n  plugin:\n    implements: example\n    platforms:\n      $host: {dartPluginClass: Example.Impl, dartFileName: src/impl.dart}\n")?
+        assert try { validate(closure)?; false } catch { flux.Error { code, .. } => code == 7, _ => ? }
+        let plugin = "flutter:\n  plugin:\n    platforms:\n      $host: {default_package: example_impl}\n      android: {package: dev.example, pluginClass: Example}\n      web: {pluginClass: Example, fileName: example.dart}\n      ios: {sharedDarwinSource: true}\n"
+        for constraint in ["'>=2.11.0 <4.0.0'", "'^3.0.0'", "any", "null"] {
+            std.sys.write_text("$root/pubspec.yaml", "${plugin}environment: {flutter: $constraint}\n")?
+            assert validate(closure)?
+        }
+        for constraint in ["false", "'not a version'", "'^3.0.0 <4.0.0'", "'3.0.0 || 3.1.0'", "'ANY'"] {
+            std.sys.write_text("$root/pubspec.yaml", "${plugin}environment: {flutter: $constraint}\n")?
+            assert try { validate(closure)?; false } catch { flux.Error { code, .. } => code == 7, _ => ? }
+        }
+        std.sys.write_text("$root/pubspec.yaml", plugin)?
+        closure.insert("alternate", "$root/alternate")
+        std.sys.Fs.make_dir_all("$root/alternate")?
+        std.sys.write_text("$root/alternate/pubspec.yaml", "flutter: {plugin: {implements: example, platforms: {$host: {dartPluginClass: Alternate}}}}\n")?
+        assert try { validate(closure)?; false } catch { flux.Error { message, .. } => message.contains("example:$host"), _ => ? }
+    }
+}
+
+test "explicit self defaults must be Dart-only and platform fields must be typed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-plugin-fields")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let closure = Map.new<str, str>()
+        closure.insert("example", root.clone())
+        let host = match std.os.target() { .Windows => "windows", .MacOs => "macos", _ => "linux" }
+        let self_default = "implements: example, platforms: {$host: {dartPluginClass: Example, default_package: example}}"
+        std.sys.write_text("$root/pubspec.yaml", "flutter: {plugin: {$self_default}}\n")?
+        assert validate(closure)?
+        closure.insert("broken", "$root/broken")
+        std.sys.Fs.make_dir_all("$root/broken")?
+        for bad in ["platforms: null", "platforms: {linux: null}", "platforms: {other: {ffiPlugin: true}}",
+            "platforms: {linux: {dartPluginClass: null}}", "platforms: {linux: {dartPluginClass: true}}",
+            "platforms: {linux: {dartPluginClass: Example, dartFileName: src/../a.dart}}",
+            "platforms: {linux: {pluginClass: Example, dartFileName: example.dart}}",
+            "platforms: {android: {pluginClass: Example, dartPluginClass: ExampleDart}}",
+            "platforms: {ios: {ffiPlugin: true, sharedDarwinSource: 'true'}}",
+            "platforms: {windows: {pluginClass: Example, supportedVariants: [win32, 1]}}",
+            "platforms: {web: {pluginClass: Example, fileName: true}}",
+            "implements: [example], platforms: {linux: {ffiPlugin: true}}",
+            "pluginClass: null, platforms: {linux: {ffiPlugin: true}}",
+            "platforms: {linux: {default_package: missing}}",
+            "platforms: {linux: {default_package: broken, dartPluginClass: Example}}"] {
+            std.sys.write_text("$root/broken/pubspec.yaml", "flutter: {plugin: {$bad}}\n")?
+            assert try { validate(closure)?; false } catch { flux.Error { code, .. } => code == 7, _ => ? }
+        }
+    }
+}

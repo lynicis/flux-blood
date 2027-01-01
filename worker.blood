@@ -1,0 +1,105 @@
+namespace flux.worker
+
+pub struct Spec {
+    root: str, tester: str, icu: str, assets: str, font_config: str, kernel: str,
+    packages: str, suite: str, app: str, filters: str = "", probe: str = "", expanded: bool = false, libraries: str = "",
+}
+
+pub fn environment() -> Vec<str> needs { std.sys.Env } fails { std.Malformed } {
+    let entries = Vec.new<str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str()?
+        match key {
+            "SERVER_PORT" | "FLUX_TEST_TOKEN" | "FLUX_TEST_SUITE" | "FLUTTER_TEST" | "FONTCONFIG_FILE"
+            | "UNIT_TEST_ASSETS" | "APP_NAME" | "FLUX_TEST_FILTERS" | "FLUTTER_TEST_IMPELLER" | "FLUX_TEST_EVIDENCE" => continue,
+            _ => entries.push("$key=${entry.value.to_str()?}"),
+        }
+    }
+    entries
+}
+
+fn accept(listener: std.os.Fd, mut child: std.sys.IoChild, until: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, flux.cancel.Console } fails { std.sys.IoError, flux.Error } {
+    loop {
+        check_deadline(until)?
+        try { return std.sys.Net.accept_nonblocking(listener)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if child.try_wait()?.is_some() { fail protocol("flutter_tester exited before connecting") }
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+            _ => ?,
+        }
+    }
+}
+
+fn session(spec: Spec, listener: std.os.Fd, mut child: std.sys.IoChild, token: str, deadline: u64, mut results: Results)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let socket = accept(listener, mut child, deadline)?
+    defer std.sys.Net.close(move socket)?
+    std.sys.Net.set_nonblocking(socket, true)?
+    upgrade(socket, token, deadline)?
+    let probing = !spec.probe.is_empty()
+    let path = if probing { "" } else { std.path.relative(spec.root, spec.suite) }
+    let state = Run { path, expanded: spec.expanded && !probing, channels: Set.new(),
+        probe: spec.probe.clone(), deadline: if probing { deadline } else { 0 }, results: Results { launched: true } }
+    // A later disconnect must not erase cases that already completed.
+    defer { results = finish(mut state) }
+    try { listen(socket, mut state, spec.suite)? } catch {
+        std.json.Bad { .. } => fail protocol("invalid RemoteListener envelope"),
+        _ => ?,
+    }
+    if child.try_wait()? is .Some(status) {
+        if status != (.Code { code: 0 }) { fail protocol("flutter_tester exited unsuccessfully") }
+    }
+}
+
+pub fn run(spec: Spec) -> Results
+    needs { std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let results = Results {}
+    launch(spec, environment()?, mut results)?
+    results
+}
+
+pub fn launch(spec: Spec, move entries: Vec<str>, mut results: Results)
+    needs { std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    flux.cancel.check()?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close(move listener)?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let nonce = std.sys.Random.bytes(16) ?? fail protocol("generating worker connection token")
+    let token = std.enc.base64_str(nonce, .UrlNoPad)
+    let cmd = std.sys.command(spec.tester)
+    cmd.cwd = spec.root.clone()
+    cmd.args = ["--disable-vm-service", "--enable-checked-mode", "--verify-entry-points", "--enable-software-rendering",
+        "--skia-deterministic-rendering", "--non-interactive", "--use-test-fonts", "--disable-asset-fonts",
+        "--icu-data-file-path=${spec.icu}", "--packages=${spec.packages}", "--flutter-assets-dir=${spec.assets}", spec.kernel.clone()]
+    if std.os.target() == .Windows && !spec.libraries.is_empty() {
+        let updated = false
+        for entry in mut entries {
+            if entry.len() >= 5 && entry.is_char_boundary(5) && entry[0..5].lower() == "path=" {
+                entry = "PATH=${spec.libraries};${entry[5..entry.len()]}"
+                updated = true
+            }
+        }
+        if !updated { entries.push("PATH=${spec.libraries}") }
+    }
+    entries.push("SERVER_PORT=${std.sys.Net.local_port(listener)?}")
+    entries.push("FLUX_TEST_TOKEN=$token")
+    entries.push("FLUX_TEST_SUITE=${spec.suite}")
+    entries.push("FLUTTER_TEST=true")
+    entries.push("FONTCONFIG_FILE=${spec.font_config}")
+    entries.push("UNIT_TEST_ASSETS=${spec.assets}")
+    entries.push("APP_NAME=${spec.app}")
+    if !spec.filters.is_empty() { entries.push("FLUX_TEST_FILTERS=${spec.filters}") }
+    cmd.env = .Some(move entries)
+    let output: std.sys.Stream = if spec.probe.is_empty() { .Inherit } else { .Null }
+    let deadline = std.sys.Clock.now() + 15000000000
+    if spec.probe.is_empty() { flux.cancel.project_launch()? }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: output.clone(), stderr: output, own_group: true, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+    results.launched = true
+    session(spec, listener, mut child, token, deadline, mut results)?
+}

@@ -1,0 +1,26 @@
+namespace flux.request
+
+test "ambiguous option arity must not enable pub or replace package_config" {
+    assert (try split(["--plain-name", "--", "--pub"])).is_err()
+    assert (try split(["--future-option", "--", "--pub"])).is_err()
+    assert (try split(["--future-option", "--plain-name", "--pub"])).is_err()
+    assert (try split(["--flutter", "test/x.dart", "--packages=alternate.json"])).is_err()
+    assert (try split(["--plain-name", "--", "--packages", "alternate.json"])).is_err()
+}
+
+test "only unconsumed Flux controls are removed" {
+    let opts = split(["--plain-name", "--flutter", "-n", "--pub", "--tags", "--packages", "--no-cache", "--no-daemon", "--", "--pub"])?
+    assert opts.no_cache && opts.no_daemon && !opts.forced
+    assert opts.args == ["--plain-name", "--flutter", "-n", "--pub", "--tags", "--packages", "--", "--pub"]
+}
+
+test "direct options retain order, attached values and literal targets" {
+    let req = parse(["-j2", "-r=expanded", "--dart-define=KEY=a=b", "--plain-name", "--", "-n^test", "--", "--x.dart"])?
+    assert req.workers == 2 && req.expanded
+    assert req.targets == ["--x.dart"]
+    assert req.defines == ["-DKEY=a=b"]
+    assert req.filters() == r#"[["^test"],["--"]]"#
+    assert (try parse(["-j0"])).is_err()
+    assert (try parse(["--dart-define=FLUTTER_VERSION_SUFFIX=x"])).is_err()
+    assert (try parse(["--machine"])).is_err()
+}

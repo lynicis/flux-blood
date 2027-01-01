@@ -1,0 +1,280 @@
+namespace flux.flutter
+
+fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.write_text(path, text)? }
+
+fn project(prefix: str) -> (std.r#test.TempDir, str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix(prefix)?
+    let root = temp.path()
+    (move temp, root)
+}
+
+test "leading annotations are detected through comments shebangs and BOMs" {
+    assert has_leading_annotation("@TestOn('vm')\nvoid main() {}")
+    assert has_leading_annotation("\u{2003}/* header */\u{a0}@Tags(['widget'])")
+    assert has_leading_annotation("// note\n/* a /* nested */ */\n@Tags(['foo'])\nvoid main() {}")
+    assert has_leading_annotation("#!/usr/bin/env dart\n\n@TestOn('vm')\nvoid main() {}")
+    assert has_leading_annotation("\u{feff}// header\n\r\n\t @TestOn('vm')\nvoid main() {}")
+    assert !has_leading_annotation("// @TestOn is not metadata\nvoid main() {}")
+    assert !has_leading_annotation("/* unterminated @TestOn")
+    assert !has_leading_annotation("void main() { print('@'); }")
+}
+
+test "discover collects test files below the target excluding integration and dot files" {
+    provide { std.sys.Host } {
+        let (temp, root) = project("flux-discover")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all("$root/test/nested")?
+        std.sys.Fs.make_dir_all("$root/integration_test")?
+        write("$root/test/a_test.dart", "void main() {}")?
+        write("$root/test/nested/b_test.dart", "void main() {}")?
+        write("$root/test/._c_test.dart", "void main() {}")?
+        write("$root/test/d.dart", "void main() {}")?
+        write("$root/integration_test/e_test.dart", "void main() {}")?
+        let suites = Set.new<str>()
+        discover(root, "$root/test", mut suites)?
+        assert suites.len() == 2
+        assert suites.contains("$root/test/a_test.dart")
+        assert suites.contains("$root/test/nested/b_test.dart")
+        // explicit file targets must be Dart files
+        let error: Option<flux.Error> = try { discover(root, "$root/test/d.dart", mut suites)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }) }
+        assert error.is_none()
+        let outside: Option<flux.Error> = try { discover(root, "$root/integration_test", mut suites)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }) }
+        assert outside is .Some(e) && e.code == 7
+    }
+}
+
+test "suite configuration finds the nearest config above the suite and rejects dart_test.yaml" {
+    provide { std.sys.Host } {
+        let (temp, root) = project("flux-config")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all("$root/test/deep")?
+        write("$root/test/flutter_test_config.dart", "Future<void> testExecutable(Future<void> Function() body) => body();")?
+        write("$root/pubspec.yaml", "name: app\n")?
+        write("$root/test/deep/deep_test.dart", "void main() {}")?
+        let config = suite_configuration(root, "$root/test/deep/deep_test.dart")?
+        // The nearest config above the suite wins even across a directory level.
+        assert config == "$root/test/flutter_test_config.dart"
+        write("$root/test/top_test.dart", "void main() {}")?
+        let config = suite_configuration(root, "$root/test/top_test.dart")?
+        assert config == "$root/test/flutter_test_config.dart"
+        write("$root/test/deep/dart_test.yaml", "tags: {}\n")?
+        let error: Option<flux.Error> = try { suite_configuration(root, "$root/test/deep/deep_test.dart")?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }), _ => ? }
+        assert error is .Some(e) && e.code == 7
+    }
+}
+
+test "suite configuration picks the config nearest the suite" {
+    provide { std.sys.Host } {
+        let (temp, root) = project("flux-config-near")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all("$root/test/near")?
+        write("$root/flutter_test_config.dart", "Future<void> testExecutable(Future<void> Function() body) => body();")?
+        write("$root/test/near/flutter_test_config.dart", "Future<void> near(Future<void> Function() body) => body();")?
+        write("$root/test/near/near_test.dart", "void main() {}")?
+        let config = suite_configuration(root, "$root/test/near/near_test.dart")?
+        assert config == "$root/test/near/flutter_test_config.dart"
+        write("$root/test/other_test.dart", "void main() {}")?
+        let config = suite_configuration(root, "$root/test/other_test.dart")?
+        // No pubspec.yaml in test/: the search continues to the project root.
+        assert config == "$root/flutter_test_config.dart"
+    }
+}
+
+test "detect routes on manifests and the lockfile" {
+    provide { std.sys.Host } {
+        let (temp, root) = project("flux-detect-plain")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write("$root/pubspec.yaml", "name: app\nenvironment:\n  sdk: ^3.0.0\n")?
+        assert !detect(root)?
+
+        write("$root/pubspec.yaml", "name: app\nflutter:\n")?
+        assert detect(root)?
+
+        write("$root/pubspec.yaml", "name: app\nenvironment:\n  sdk: ^3.0.0\n  flutter: '>=3.0.0 <4.0.0'\n")?
+        assert detect(root)?
+
+        write("$root/pubspec.yaml", "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n")?
+        assert detect(root)?
+
+        write("$root/pubspec.yaml", "name: app\nenvironment:\n  sdk: ^3.0.0\n")?
+        assert !detect(root)?
+        write("$root/pubspec.lock", "packages:\n  flutter:\n    source: sdk\n    description: flutter\n")?
+        assert !detect(root)?
+        write("$root/pubspec.lock", "packages:\n  flutter:\n    source: sdk\n    version: '0.0.0'\n")?
+        assert detect(root)?
+    }
+}
+
+test "detect follows path dependencies and applies overrides" {
+    provide { std.sys.Host } {
+        let (temp, root) = project("flux-detect-deps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all("$root/tool")?
+        write("$root/pubspec.yaml", "name: app\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  tool:\n    path: tool\n")?
+        write("$root/tool/pubspec.yaml", "name: tool\nenvironment:\n  sdk: ^3.0.0\n")?
+        assert !detect(root)?
+        write("$root/tool/pubspec.yaml", "name: tool\nenvironment:\n  sdk: ^3.0.0\n  flutter: '>=3.0.0 <4.0.0'\n")?
+        assert detect(root)?
+
+        // A dependency's flutter: section alone does not require the SDK.
+        write("$root/tool/pubspec.yaml", "name: tool\nflutter:\n  plugin:\n    platforms: {}\n")?
+        assert !detect(root)?
+
+        write("$root/pubspec.yaml", "name: app\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  tool:\n    path: tool\ndependency_overrides:\n  tool:\n    sdk: flutter\n")?
+        assert detect(root)?
+    }
+}
+
+test "localization generation is required only when needed" {
+    provide { std.sys.Host } {
+        let (temp, root) = project("flux-l10n")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        check_localizations(root)?
+        std.sys.Fs.make_dir_all("$root/lib/l10n")?
+        write("$root/lib/l10n/app_en.arb", "{}")?
+        let error: Option<flux.Error> = try { check_localizations(root)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }) }
+        assert error is .Some(e) && e.code == 7
+        write("$root/lib/l10n/app_localizations.dart", "class AppL10n {}\n")?
+        check_localizations(root)?
+        std.sys.Fs.remove("$root/lib/l10n/app_localizations.dart")?
+        write("$root/l10n.yaml", "arb-dir: lib/l10n\noutput-dir: gen\noutput-localization-file: l10n.dart\n")?
+        let error: Option<flux.Error> = try { check_localizations(root)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }) }
+        assert error is .Some(e) && e.code == 7
+        std.sys.Fs.make_dir_all("$root/gen")?
+        write("$root/gen/l10n.dart", "class L10n {}\n")?
+        check_localizations(root)?
+    }
+}
+
+fn fake_sdk(parent: str) -> (str, str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let identity = "{\"frameworkVersion\":\"3.47.9\",\"channel\":\"stable\",\"repositoryUrl\":\"https://github.com/flutter/flutter.git\",\"frameworkRevision\":\"c197ca5199e9ee5661e865596c9c07294dfab51c\",\"engineRevision\":\"89c39edfdfae2949f6806e4a315c0c08522238b7\",\"dartSdkVersion\":\"3.13.7\"}"
+    let sdk = std.path.join(parent, "sdk")
+    std.sys.Fs.make_dir_all("$sdk/bin/cache")?
+    std.sys.Fs.make_dir_all("$sdk/packages/flutter_test")?
+    write("$sdk/bin/flutter", "#!/bin/sh\n")?
+    write("$sdk/bin/cache/flutter.version.json", identity)?
+    write("$sdk/packages/flutter_test/pubspec.yaml", "name: flutter_test\n")?
+    let launcher = std.sys.Fs.resolve("$sdk/bin/flutter")?
+    (move sdk, move launcher)
+}
+
+fn admitted(prefix: str, pubspec: str, suite: str) -> (std.r#test.TempDir, Option<Direct>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer std.r#test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let (sdk, launcher) = fake_sdk(root)?
+    std.sys.Fs.make_dir_all("$root/test")?
+    write("$root/pubspec.yaml", pubspec)?
+    write("$root/test/app_test.dart", suite)?
+    let closure = Map.new<str, str>()
+    closure.insert("app", std.sys.Fs.resolve("$root")?)
+    closure.insert("flutter_test", std.sys.Fs.resolve("$sdk/packages/flutter_test")?)
+    let direct = admit(std.sys.Fs.resolve("$root")?, launcher, [], closure)?
+    (move temp, direct)
+}
+
+test "admit accepts a plain project and records its selection" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let (temp, direct) = admitted("flux-admit", "name: app\nenvironment:\n  sdk: ^3.0.0\n", "void main() {}\n")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let .Some(direct) = move direct else { assert false; return }
+        let root = direct.root
+        assert direct.suites.len() == 1
+        assert direct.suites[0] == "$root/test/app_test.dart"
+        assert direct.configs[0] == ""
+        assert direct.app == "app"
+        assert direct.packages == "$root/.dart_tool/package_config.json"
+        assert direct.defines.is_empty()
+        assert direct.filters.is_empty()
+    }
+}
+
+test "admit applies the default flavor and rejects annotated suites" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let (temp, direct) = admitted("flux-flavor", "name: app\nflutter:\n  default-flavor: paid\n", "void main() {}\n")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let .Some(direct) = move direct else { assert false; return }
+        assert direct.flavor == "paid"
+        assert direct.defines.len() == 1
+        assert direct.defines[0] == "-DFLUTTER_APP_FLAVOR=paid"
+
+        // A leading annotation is an eligibility rejection, not an empty selection.
+        let temp = std.r#test.TempDir.with_prefix("flux-annotated")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (sdk, launcher) = fake_sdk(root)?
+        std.sys.Fs.make_dir_all("$root/test")?
+        write("$root/pubspec.yaml", "name: app\n")?
+        write("$root/test/app_test.dart", "@TestOn('vm')\nvoid main() {}\n")?
+        let closure = Map.new<str, str>()
+        closure.insert("app", std.sys.Fs.resolve("$root")?)
+        closure.insert("flutter_test", std.sys.Fs.resolve("$sdk/packages/flutter_test")?)
+        let error: Option<flux.Error> = try { let _ = admit(std.sys.Fs.resolve(root)?, launcher, [], closure)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }), _ => ? }
+        assert error is .Some(e) && e.code == 7
+    }
+}
+
+test "admit delegates suites governed by dart_test.yaml" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-darttest")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (sdk, launcher) = fake_sdk(root)?
+        std.sys.Fs.make_dir_all("$root/test")?
+        write("$root/pubspec.yaml", "name: app\n")?
+        write("$root/test/app_test.dart", "void main() {}\n")?
+        write("$root/test/dart_test.yaml", "tags: {}\n")?
+        let closure = Map.new<str, str>()
+        closure.insert("app", std.sys.Fs.resolve("$root")?)
+        closure.insert("flutter_test", std.sys.Fs.resolve("$sdk/packages/flutter_test")?)
+        let error: Option<flux.Error> = try { let _ = admit(std.sys.Fs.resolve(root)?, launcher, [], closure)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }), _ => ? }
+        assert error is .Some(e) && e.code == 7
+    }
+}
+
+test "admit rejects invalid bundle inputs as hard failures" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-invalid")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (sdk, launcher) = fake_sdk(root)?
+        std.sys.Fs.make_dir_all("$root/test")?
+        write("$root/test/app_test.dart", "void main() {}\n")?
+        write("$root/pubspec.yaml", "name: app\nflutter: 7\n")?
+        let closure = Map.new<str, str>()
+        closure.insert("app", std.sys.Fs.resolve("$root")?)
+        closure.insert("flutter_test", std.sys.Fs.resolve("$sdk/packages/flutter_test")?)
+        let error: Option<flux.Error> = try { let _ = admit(std.sys.Fs.resolve(root)?, launcher, [], closure)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }), _ => ? }
+        assert error is .Some(e) && e.code == 1 && e.message == "expected a flutter map"
+
+        write("$root/pubspec.yaml", "name: app\nflutter:\n  generate: maybe\n")?
+        let error: Option<flux.Error> = try { let _ = admit(std.sys.Fs.resolve(root)?, launcher, [], closure)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }), _ => ? }
+        assert error is .Some(e) && e.code == 1 && e.message == "flutter generate must be a boolean"
+    }
+}
+
+test "generate without a localization template admits; a template requires generation" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let (temp, direct) = admitted("flux-generate", "name: app\nflutter:\n  generate: true\n", "void main() {}\n")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        assert direct.is_some()
+
+        let temp = std.r#test.TempDir.with_prefix("flux-generate-l10n")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (sdk, launcher) = fake_sdk(root)?
+        std.sys.Fs.make_dir_all("$root/test")?
+        std.sys.Fs.make_dir_all("$root/lib/l10n")?
+        write("$root/pubspec.yaml", "name: app\nflutter:\n  generate: true\n")?
+        write("$root/test/app_test.dart", "void main() {}\n")?
+        write("$root/lib/l10n/app_en.arb", "{}")?
+        let closure = Map.new<str, str>()
+        closure.insert("app", std.sys.Fs.resolve("$root")?)
+        closure.insert("flutter_test", std.sys.Fs.resolve("$sdk/packages/flutter_test")?)
+        let error: Option<flux.Error> = try { let _ = admit(std.sys.Fs.resolve(root)?, launcher, [], closure)?; .None } catch { flux.Error { message, code } => .Some(flux.Error { message, code }), _ => ? }
+        assert error is .Some(e) && e.code == 7
+    }
+}

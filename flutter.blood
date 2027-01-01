@@ -1,0 +1,273 @@
+namespace flux.flutter
+
+fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.OsPath.from_str(path).is_absolute() { return path.clone() }
+    std.path.join(std.sys.Fs.resolve(".")?, path)
+}
+
+fn find_launcher() -> str needs { std.sys.Fs, std.sys.Env } fails { flux.Error, std.sys.IoError } {
+    let missing = "could not find Flutter; set FLUTTER_ROOT or add flutter to PATH"
+    let windows = std.os.target() == .Windows
+    let name = if windows { "flutter.bat" } else { "flutter" }
+    if std.sys.Env.var("FLUTTER_ROOT") is .Some(root) && !root.is_empty() {
+        let candidate = "$root/bin/$name"
+        if is_file(candidate) { return absolute(candidate)? }
+    }
+    let path = std.sys.Env.var("PATH") ?? fail flux.Error { message: missing }
+    let names: Vec<str> = if windows { ["flutter.bat", "flutter.cmd", "flutter.exe", "flutter"] } else { ["flutter"] }
+    for dir in path.split(if windows { ";" } else { ":" }) {
+        for candidate in names {
+            let joined = if dir.is_empty() { candidate.clone() } else { "$dir/$candidate" }
+            if is_file(joined) { return absolute(joined)? }
+        }
+    }
+    fail flux.Error { message: missing }
+}
+
+fn inherit_environment() -> Vec<str> needs { std.sys.Env } fails { std.Malformed } {
+    let entries = Vec.new<str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str()?
+        if key == "FLUX_TEST_EVIDENCE" { continue }
+        entries.push("$key=${entry.value.to_str()?}")
+    }
+    entries
+}
+
+fn fallback(root: str, launcher: str, args: Vec<str>, reason: str, mut log: flux.evidence.Log, verbose: bool) -> i32
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    flux.cancel.allow_fallback(reason)?
+    log.report.route = .Some("flutter_fallback")
+    let start = std.sys.Clock.now()
+    if verbose { std.sys.Stdio.eprintln("flux: using flutter test --no-pub ($reason)") }
+    let command = std.sys.command(launcher)
+    command.cwd = root.clone()
+    command.args = ["test", "--no-pub"]
+    for arg in args { command.args.push(arg.clone()) }
+    command.env = .Some(inherit_environment()?)
+    let status = flux.cancel.delegate(command)?
+    log.phase("delegation", start)
+    status
+}
+
+priv fn execute_direct(mut log: flux.evidence.Log, direct: Direct, closure: Map<str, str>, metadata: str, refresh: bool, daemon: bool, verbose: bool) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let started = std.sys.Clock.now()
+    let state = "${direct.root}/.dart_tool/flux_test"
+    std.sys.Fs.make_dir_all("$state/tmp")?
+    let nonce = std.sys.Random.bytes(16) ?? fail flux.Error { message: "creating private Flutter test workspace" }
+    let workspace = "$state/tmp/run-${std.enc.hex_str(nonce)}"
+    std.sys.Fs.create_dir_mode(workspace, 448)?
+    defer std.sys.Fs.remove_tree(workspace) ?? ()
+    errdefer log.failed_hooks(workspace)
+    if !metadata.is_empty() { std.sys.write_text("$workspace/admitted-metadata", metadata)? }
+
+    let source = flux.worker.bootstrap(direct.packages, direct.suites, direct.configs, direct.update_goldens)
+    let request = flux.kernel.Request {
+        sdk: direct.sdk.clone(), root: direct.root.clone(), workspace: workspace.clone(), source,
+        suites: direct.suites.clone(), configs: direct.configs.clone(), defines: direct.defines.clone(),
+        refresh, verbose, daemon,
+    }
+    let failures = flux.kernel.Failures {}
+    errdefer { log.report.recoveries = failures.recoveries }
+    // Env is not shareable: the fork rebuilds it from a borrowed snapshot of pairs.
+    let environment = std.sys.Env.vars()
+    let prepared: (Option<flux.kernel.Kernel>, flux.bundle.Bundle, u64) = scope {
+        // A fork may raise one error type; carry the bundle outcome as flux.Error.
+        let bundle_task = fork {
+            errdefer { let _ = flux.cancel.preparation_failed(flux.cancel.BUNDLE) }
+            let bundle_start = std.sys.Clock.now()
+            let ready = try {
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from(environment)?) } {
+                    try { flux.bundle.prepare(direct.root, direct.sdk, closure, workspace, direct.flavor, refresh, verbose)? } catch {
+                        flux.Error { message, code } => fail flux.Error { message, code },
+                        std.sys.IoError { kind, path } => fail flux.Error {
+                            message: "preparing Flutter Test Bundle: $path (${io_reason(kind)})", code: 1,
+                        },
+                        std.Malformed { at } => fail flux.Error {
+                            message: "preparing Flutter Test Bundle: malformed input at byte $at", code: 1,
+                        },
+                    }
+                }
+            } catch {
+                std.Malformed { at } => fail flux.Error {
+                    message: "preparing Flutter Test Bundle: malformed environment snapshot at byte $at", code: 1,
+                },
+                _ => ?,
+            }
+            (ready, std.sys.Clock.now() - bundle_start)
+        }
+        let compile_start = std.sys.Clock.now()
+        let kernel = try { flux.kernel.runnable(request, direct.update_goldens, mut failures)? } catch {
+            err => {
+                let first = flux.cancel.preparation_failed(flux.cancel.COMPILER)
+                match std.tasks.Task.join(move bundle_task) {
+                    .Ok(pair) => { let (bundle, _) = move pair; flux.bundle.release(move bundle) },
+                    .Err(other) => { if first == flux.cancel.BUNDLE { fail other } },
+                }
+                fail err
+            }
+        }
+        log.phase("compiler", compile_start)
+        match std.tasks.Task.join(move bundle_task) {
+            .Ok(pair) => { let (bundle, duration) = move pair; (kernel, bundle, duration) },
+            .Err(err) => { flux.kernel.dispose(move kernel); fail err },
+        }
+    }
+    let (kernel, bundle, duration) = move prepared
+    log.elapsed("bundle", duration)
+    let daemon_used = failures.daemon_used
+    if verbose {
+        std.sys.Stdio.eprintln("flux: direct Flutter execution (${if daemon_used { "compiler daemon" } else { "stateless" }})")
+    }
+    defer flux.bundle.release(move bundle)
+    log.report.hook_launches = bundle.prepared.launches.clone()
+    log.cache("native", bundle.prepared.native)
+    log.cache("hooks", bundle.prepared.hooks)
+    log.cache("bundle", bundle.cache)
+    log.cache("bundle_storage", bundle.storage)
+    for name in bundle.phases_us.keys_view() {
+        // The fork measured these; replay them through the evidence log.
+        log.elapsed(name, (bundle.phases_us.get(name) ?? 0) * 1000)
+    }
+    // A reporting failure must still release the compiled kernel pin.
+    try { flux.kernel.report(failures, mut log)? } catch { err => { flux.kernel.dispose(move kernel); fail err } }
+    match move kernel {
+        .Some(kernel) => {
+            log.report.compiler = .Some(kernel.source.clone())
+            log.cache("kernel_storage", if kernel.pinned { "pinned" } else { "private" })
+            let spec = flux.worker.Spec {
+                root: direct.root.clone(), tester: direct.sdk.tester.clone(), icu: direct.sdk.icu.clone(),
+                assets: bundle.assets.clone(), font_config: bundle.font_config.clone(), kernel: kernel.path.clone(),
+                packages: direct.packages.clone(), suite: "", app: direct.app.clone(), filters: direct.filters.clone(),
+                expanded: direct.expanded, libraries: bundle.prepared.libraries.clone(),
+            }
+            defer flux.kernel.release(move kernel)
+            flux.scheduling.run(mut log, spec, failures.runnable, direct.defines, direct.workers, started)?
+        },
+        .None => {
+            flux.cancel.check()?
+            flux.scheduling.summary(log.report.uncompiled.len(), started)?
+        },
+    }
+}
+
+fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory",
+        .Denied | .NotPermitted => "Permission denied",
+        .Exists => "File exists",
+        .NotDir => "Not a directory",
+        .IsDir => "Is a directory",
+        .BrokenPipe => "Broken pipe",
+        .Other { code } => "os error $code",
+        _ => "I/O error",
+    }
+}
+
+fn daemon_enabled() -> bool needs { std.sys.Env } {
+    for key in ["GITHUB_ACTIONS", "GITLAB_CI", "TF_BUILD"] {
+        if std.sys.Env.var_bytes(key).is_some() { return false }
+    }
+    match (std.sys.Env.var("CI") ?? "").lower() {
+        "" | "false" | "0" | "no" | "off" => true,
+        _ => false,
+    }
+}
+
+priv fn dispatch(root: str, args: Vec<str>, verbose: bool, mut log: flux.evidence.Log) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let admission_start = std.sys.Clock.now()
+    let closure = flux.admission.validate(root)?
+    let launcher = find_launcher()?
+    let options = flux.request.split(args)?
+    if options.forced {
+        log.phase("admission", admission_start)
+        return fallback(root, launcher, options.args, "--flutter requested", mut log, verbose)?
+    }
+    log.report.route = .Some("direct")
+    let direct: Option<Direct> = try { admit(root, launcher, options.args, closure)? } catch {
+        flux.Error { code: 7, message } => {
+            if flux.cancel.interrupted() { fail flux.Error { code: 7, message } }
+            log.phase("admission", admission_start)
+            return fallback(root, launcher, options.args, message, mut log, verbose)?
+        },
+        flux.Error { code: 64, .. } => {
+            log.phase("admission", admission_start)
+            return 64
+        },
+        _ => ?,
+    }
+    let .Some(direct) = move direct else {
+        log.phase("admission", admission_start)
+        return 1
+    }
+    let metadata = if flux.hooks.active(closure)? { flux.hooks.metadata(direct.root)? } else { "" }
+    log.phase("admission", admission_start)
+    // Admit canonicalized the project; all direct state lives under that root.
+    log.select(direct.root, direct.suites, direct.configs)
+    let state = "${direct.root}/.dart_tool/flux_test"
+    let probe_start = std.sys.Clock.now()
+    let hit = try { flux.probe.run(direct.sdk, direct.root, state, options.no_cache, verbose)? } catch {
+        flux.Error { message, .. } => {
+            log.phase("probe", probe_start)
+            if flux.cancel.interrupted() { fail flux.Error { message: "interrupted", code: 130 } }
+            let reason = "SDK probe did not establish compatibility: $message"
+            return fallback(root, launcher, options.args, reason, mut log, verbose)?
+        },
+        std.sys.IoError { path, .. } => {
+            log.phase("probe", probe_start)
+            if flux.cancel.interrupted() { fail flux.Error { message: "interrupted", code: 130 } }
+            let reason = "SDK probe did not establish compatibility: SDK probe I/O failed: $path"
+            return fallback(root, launcher, options.args, reason, mut log, verbose)?
+        },
+        std.Malformed { at } => {
+            log.phase("probe", probe_start)
+            if flux.cancel.interrupted() { fail flux.Error { message: "interrupted", code: 130 } }
+            let reason = "SDK probe did not establish compatibility: malformed SDK probe input at byte $at"
+            return fallback(root, launcher, options.args, reason, mut log, verbose)?
+        },
+    }
+    log.cache("sdk_probe", if hit { "hit" } else if options.no_cache { "refresh" } else { "miss" })
+    log.phase("probe", probe_start)
+    let daemon = !options.no_daemon && daemon_enabled()
+    try { execute_direct(mut log, direct, closure, metadata, options.no_cache, daemon, verbose)? } catch {
+        flux.Error { code: 7, message } => {
+            if flux.cancel.interrupted() { fail flux.Error { code: 7, message } }
+            return fallback(root, launcher, options.args, message, mut log, verbose)?
+        },
+        _ => ?,
+    }
+}
+
+fn note_publish(mut log: flux.evidence.Log, code: i32) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try { flux.evidence.publish(mut log, code)? } catch {
+        flux.Error { message, .. } => std.sys.Stdio.eprintln("flux: $message")
+    }
+}
+
+pub fn execute(root: str, args: Vec<str>, verbose: bool) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let lock = flux.scripts.project_lock(root, false)?
+    defer flux.scripts.release(move lock)
+    let log = flux.evidence.open(verbose)?
+    defer flux.evidence.discard(move log)
+    let status = try { dispatch(root, args, verbose, mut log)? } catch {
+        flux.Error { message, code } => {
+            if flux.cancel.interrupted() { note_publish(mut log, 130); return 130 }
+            note_publish(mut log, code)
+            fail flux.Error { message, code }
+        },
+        err => {
+            if flux.cancel.interrupted() { note_publish(mut log, 130); return 130 }
+            note_publish(mut log, 1)
+            fail err
+        },
+    }
+    flux.evidence.publish(mut log, status)?
+    status
+}

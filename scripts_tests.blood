@@ -1,0 +1,68 @@
+namespace flux.scripts
+
+test "parent flux.yaml takes precedence and preserves shell arguments and status" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-scripts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let child = temp.join("nested")?
+        std.sys.Fs.make_dir_all(child)?
+        std.sys.write_text(std.path.join(child, "pubspec.yaml"), "flux:\n  scripts:\n    probe: exit 88\n")?
+        std.sys.write_text(temp.join("flux.yaml")?, "scripts:\n  probe:\n    run: >-\n      printf '%s\\n' \"$$FLUX_ROOT\" \"$$FLUX_SCRIPT\" \"$$HOME\" \"$$FILLED\" \"$$FLAG\" \"$$@\" > result; exit 7\n    env:\n      FILLED: 42\n      FLAG: TRUE\n")?
+        let status = flux.scripts.execute("run", child, ["probe", "--", "a ' \" $ b", "", "--flag", "--"], false)?
+        assert status == 7
+        let home = std.sys.Env.var("HOME") ?? ""
+        assert std.sys.Fs.read_text(temp.join("result")?)? == "${temp.path()}\nprobe\n$home\n42\ntrue\na ' \" $ b\n\n--flag\n--\n"
+    }
+}
+
+test "init quotes numeric and apostrophe-containing names" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-init")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        flux.scripts.execute("init", temp.path(), ["--name", "demo: team's tools"], false)?
+        let path = temp.join("flux.yaml")?
+        let expected = "# flux scripts — run with `flux run <script>`\nname: 'demo: team''s tools'\nscripts:\n  get: flux get\n  test: flutter test\n  analyze: dart analyze\n  build: flutter build apk\n"
+        assert std.sys.Fs.read_text(path)? == expected
+        let duplicate: Option<i32> = try flux.scripts.execute("init", temp.path(), ["--name", "01234"], false)
+        assert duplicate.is_none()
+        assert std.sys.Fs.read_text(path)? == expected
+        std.sys.Fs.remove(path)?
+        flux.scripts.execute("init", temp.path(), ["--name", "01234"], false)?
+        assert std.sys.Fs.read_text(path)?.contains("\nname: '01234'\n")
+    }
+}
+
+test "clean all protects an active Flutter project and never unlinks its guard" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-clean")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let build = temp.join("build/nested")?
+        let lockfile = temp.join("pubspec.lock")?
+        let guardfile = temp.join(".flux-test.lock")?
+        let dart_tool = temp.join(".dart_tool")?
+        let plugin = temp.join(".flutter-plugins")?
+        std.sys.Fs.make_dir_all(build)?
+        std.sys.Fs.make_dir_all(dart_tool)?
+        std.sys.write_text(lockfile, "locked")?
+        std.sys.write_text(plugin, "plugin")?
+        {
+            let shared = flux.scripts.project_lock(temp.path(), false)?
+            defer flux.scripts.release(move shared)
+            let blocked: Option<i32> = try flux.scripts.execute("clean", temp.path(), ["--all"], false)
+            assert blocked.is_none()
+            assert std.sys.Fs.read_text(lockfile)? == "locked"
+            assert std.sys.Fs.exists(build)?
+            assert std.sys.Fs.exists(dart_tool)?
+            assert std.sys.Fs.exists(plugin)?
+        }
+        assert flux.scripts.execute("clean", temp.path(), [], false)? == 0
+        assert !std.sys.Fs.exists(build)?
+        assert !std.sys.Fs.exists(dart_tool)?
+        assert !std.sys.Fs.exists(plugin)?
+        assert std.sys.Fs.exists(lockfile)?
+        assert flux.scripts.execute("clean", temp.path(), ["--all"], false)? == 0
+        assert !std.sys.Fs.exists(lockfile)?
+        assert std.sys.Fs.exists(guardfile)?
+    }
+}

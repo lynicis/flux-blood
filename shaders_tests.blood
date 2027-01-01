@@ -1,0 +1,74 @@
+namespace flux.shaders
+
+test "shader includes track transitive dependencies and higher-priority missing files" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-shader-inputs")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        let dir = "$root/with spaces"
+        let library = "$root/shader_lib"
+        let source = "$dir/color.frag"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(library)?
+        std.sys.write_text(source, "#version 460 core\r# include <shared.glsl>\n")?
+        std.sys.write_text("$dir/shared.glsl", "#if 0\n#include \"color.glsl\"\n#endif\n")?
+        std.sys.write_text("$library/color.glsl", "#include <shared.glsl>\n")?
+        let files = scan(root, library, source)?
+        assert files.contains(source) && files.contains("$dir/shared.glsl")
+        assert files.contains("$root/shared.glsl") && !files.contains("$library/shared.glsl")
+        assert files.contains("$root/color.glsl") && files.contains("$dir/color.glsl") && files.contains("$library/color.glsl")
+        std.sys.write_text("$root/color.glsl", "const int color = 0;")?
+        let shadow = scan(root, library, source)?
+        assert shadow.contains("$root/color.glsl") && !shadow.contains("$library/color.glsl") && !shadow.contains("$dir/color.glsl")
+        let out = "$dir/shader"
+        assert depfile_matches("$out: $dir/shared.glsl ./color.glsl $source\n", out, root, source, shadow)
+        assert !depfile_matches("$out: $library/color.glsl $source\n", out, root, source, shadow)
+        assert !depfile_matches("$out: $dir/shared.glsl\n", out, root, source, shadow)
+        std.sys.write_text("$root/color.glsl", "")?
+        assert scan(root, library, source)?.is_empty()
+        for unsafe in ["#include HEADER", "#include <../hidden>", "#include <dir//color>", "#unknown", "#inc\\\nlude <hidden>", "%:include <hidden>", "??=include <hidden>"] {
+            std.sys.write_text(source, unsafe)?
+            assert scan(root, library, source)?.is_empty()
+        }
+    }
+}
+
+test "shader admission rejects a broken compiler and fingerprints same-size SDK changes" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-shader-probe")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        let cache = "$root/bin/cache"
+        let sdk = flux.probe.Sdk { root: root.clone(), tester: "$cache/flutter_tester", dart: "", runtime: "", snapshot: "", patched: "", icu: "", defines: [] }
+        let exe = if std.os.target() == .Windows { "$cache/impellerc.exe" } else { "$cache/impellerc" }
+        std.sys.Fs.make_dir_all("$cache/shader_lib")?
+        std.sys.Fs.make_dir_all("$cache/dart-sdk")?
+        std.sys.write_text("$cache/flutter.version.json", "{}")?
+        std.sys.write_text("$cache/dart-sdk/version", "3.14.4")?
+        std.sys.write_text(exe, "not an executable")?
+        let tool = compiler(sdk)?
+        let deadline = std.sys.Clock.now() + 5000000000
+        let original = identity(tool, sdk, root, deadline)?
+        std.sys.write_text("$cache/dart-sdk/version", "3.14.5")?
+        let changed = identity(tool, sdk, root, deadline)?
+        assert original != changed
+        std.sys.write_text(exe, "Not an executable")?
+        assert changed != identity(tool, sdk, root, deadline)?
+        assert try { admit(sdk, root, false, false)?; false } catch { flux.Error { code, .. } => code == 7 }
+        assert !std.sys.Fs.exists("$root/.dart_tool/flux_test/shader-probe")?
+    }
+}
+
+test "a successful compiler must produce an IPLR file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-shader-output")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let output = "${temp.path()}/shader"
+        for bad in ["IPLR", "uncompiled GLSL"] {
+            std.sys.write_text(output, bad)?
+            assert try { validate_output(output, "a.frag")?; false } catch { flux.Error { message, .. } => message.contains("a.frag") }
+        }
+        std.sys.Fs.write(output, [8, 0, 0, 0, 'I', 'P', 'L', 'R'])?
+        validate_output(output, "a.frag")?
+    }
+}

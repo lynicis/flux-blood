@@ -1,0 +1,153 @@
+namespace flux.registry
+
+priv fn hex_ref(text: str, min: u64, max: u64) -> bool {
+    if text.len() < min || text.len() > max { return false }
+    let bytes: [u8] = text
+    for byte in bytes { if !std.text.is_ascii_hexdigit(byte) { return false } }
+    true
+}
+
+priv fn git_command(cwd: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("git")
+    command.cwd = cwd.clone()
+    command.args = args
+    command.stderr = .Null
+    command.timeout_ns = 120000000000u64
+    std.sys.Process.run_status(command)?
+}
+
+priv fn git_ok(output: std.sys.Output) -> bool { output.status is .Code { code: 0 } }
+
+priv fn remote_commit(url: str, reference: str) -> str needs { std.sys.Process } {
+    let answer: Option<std.sys.Output> = try git_command("", ["ls-remote", "--", url.clone(), reference.clone(), "$reference^{}"])
+    let .Some(output) = answer else { return "" }
+    if !git_ok(output) { return "" }
+    let branch = "refs/heads/$reference"
+    let tag = "refs/tags/$reference"
+    let peeled = "${if reference.starts_with("refs/tags/") { reference } else { tag }}^{}"
+    let peeled_sha = ""
+    let tag_sha = ""
+    let other_sha = ""
+    for row in std.text.split(output.stdout, "\n") {
+        let tab = row.find("\t") ?? row.len()
+        if tab == row.len() { continue }
+        let sha = row[0..tab]
+        if !hex_ref(sha, 40, 40) { continue }
+        let name = std.text.trim(row[tab + 1..])
+        if name == branch { return sha.clone() }
+        if name == peeled { peeled_sha = sha.clone() }
+        else if name == tag || name == reference { tag_sha = sha.clone() }
+        else if other_sha == "" && !name.ends_with("^{}") { other_sha = sha.clone() }
+    }
+    if peeled_sha != "" { peeled_sha } else if tag_sha != "" { tag_sha } else { other_sha }
+}
+
+priv fn checkout_commit(dir: str, reference: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let result = git_command(dir, ["rev-parse", "--verify", "--end-of-options", "$reference^{commit}"])?
+    let hash = std.text.trim(result.stdout)
+    if git_ok(result) && hex_ref(hash, 40, 40) { hash.lower() } else { "" }
+}
+
+priv fn git_location(dep: flux.Dependency, checkout: str) -> (str, str) needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(checkout)?
+    let sub = if dep.path == "" { "." } else { dep.path.clone() }
+    let dir = if sub == "." { root.clone() } else { std.sys.Fs.resolve(join(root, sub))? }
+    let path = std.sys.Fs.resolve(join(dir, "pubspec.yaml"))?
+    if !beneath(root, dir) || !beneath(root, path) {
+        fail flux.Error { message: "git dependency path `$sub` escapes its checkout for `${dep.name}`" }
+    }
+    (dir, path)
+}
+
+priv fn git_manifest(dep: flux.Dependency, path: str, base: str) -> flux.Manifest needs { std.sys.Fs }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    if !file(path) { fail flux.Error { message: "git checkout for `${dep.name}` does not contain a pubspec.yaml at the requested path" } }
+    let manifest = flux.project.parse(std.sys.Fs.read_text(path)?, base)?
+    if manifest.name != dep.name { fail flux.Error { message: "`${dep.name}` resolves to a git package declaring the name `${manifest.name}`" } }
+    manifest
+}
+
+priv fn checkout_path(root: str, dep: flux.Dependency, sha: str) -> str { join(root, "${dep.name}-$sha") }
+
+priv fn cached_git(dep: flux.Dependency, root: str, sha: str) -> Option<flux.Package> needs { std.sys.Fs }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let dest = checkout_path(root, dep, sha)
+    let base = std.sys.Fs.resolve(root)?
+    let target = std.sys.Fs.resolve(dest)?
+    if target == base || !beneath(base, target) {
+        fail flux.Error { message: "cached git checkout for `${dep.name}` escapes its cache" }
+    }
+    let (dir, path) = try { git_location(dep, dest)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return .None,
+        _ => ?,
+    }
+    if !file(path) { return .None }
+    let manifest = git_manifest(dep, path, dir)?
+    .Some(flux.Package { dep: dep.clone(), manifest, dir, resolved_ref: sha.clone() })
+}
+
+pub fn git_alias(dep: flux.Dependency, cache: str, first: str, sha: str) -> flux.Package needs { std.sys.Fs, std.sys.Process }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    package_name(dep.name)?
+    let root = join(cache, "git")
+    let dest = checkout_path(root, dep, sha)
+    if !std.sys.Fs.exists(dest)? {
+        let source = std.sys.Fs.resolve(join(root, "$first-$sha"))?
+        std.sys.Fs.symlink(source, dest) ?? ()
+    }
+    if (cached_git(dep, root, sha)?) is .Some(pkg) { return pkg }
+    // Directory symlinks can be unavailable on Windows. Clone only the already chosen revision.
+    let pinned = dep.clone()
+    pinned.git_ref = sha.clone()
+    git(pinned, cache)?
+}
+
+pub fn git(dep: flux.Dependency, cache: str) -> flux.Package needs { std.sys.Fs, std.sys.Process }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let name = dep.name
+    package_name(name)?
+    let reference = if dep.git_ref == "" { "HEAD" } else { dep.git_ref.clone() }
+    if reference.starts_with("-") || reference.contains("\0") { fail flux.Error { message: "invalid git reference for `$name`" } }
+    if std.path.OsPath.from_str(dep.path).is_absolute() || dep.path.contains("\0") {
+        fail flux.Error { message: "git dependency path `${dep.path}` escapes its checkout for `$name`" }
+    }
+    let root = join(cache, "git")
+    let advertised = if hex_ref(reference, 40, 40) { reference.lower() }
+        else if hex_ref(reference, 4, 40) { "" } else { remote_commit(dep.url, reference) }
+    if advertised != "" && (cached_git(dep, root, advertised)?) is .Some(pkg) { return pkg }
+
+    let stage = temporary_dir(root, name)?
+    defer remove_temp(stage)
+    let checkout = join(stage, "checkout")
+    let cloned = false
+    if reference != "HEAD" && advertised != "" && !hex_ref(reference, 4, 40) && !reference.starts_with("refs/") {
+        cloned = git_ok(git_command("", ["clone", "--quiet", "--depth", "1", "--branch", reference.clone(), "--", dep.url.clone(), checkout.clone()])?)
+        if !cloned { std.sys.Fs.remove_tree(checkout)? }
+    }
+    if !cloned && !git_ok(git_command("", ["clone", "--quiet", "--", dep.url.clone(), checkout.clone()])?) {
+        fail flux.Error { message: "git clone failed for `$name`" }
+    }
+    let sha = checkout_commit(checkout, if advertised == "" { reference } else { advertised })?
+    if sha == "" {
+        if !git_ok(git_command(checkout, ["fetch", "--quiet", "--depth", "1", "--", "origin", reference.clone()])?) {
+            fail flux.Error { message: "could not resolve the git commit for `$name`" }
+        }
+        sha = checkout_commit(checkout, if advertised == "" { "FETCH_HEAD" } else { advertised })?
+    }
+    if sha == "" || !git_ok(git_command(checkout, ["checkout", "--quiet", "--detach", sha.clone(), "--"] )?) {
+        fail flux.Error { message: "git checkout failed for `$name`" }
+    }
+
+    let dest = checkout_path(root, dep, sha)
+    let (sub, pubspec) = git_location(dep, checkout)?
+    let rel = std.path.relative_in(std.path.host_flavor(), std.sys.Fs.resolve(checkout)?, sub)
+    let absolute = join(std.sys.Fs.resolve(root)?, leaf(dest))
+    let dir = if rel == "." || rel == "" { absolute } else { join(absolute, rel) }
+    let manifest = git_manifest(dep, pubspec, dir)?
+    let lock = cache_lock(cache, dest)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (cached_git(dep, root, sha)?) is .Some(pkg) { return pkg }
+    std.sys.Fs.remove_tree(dest)?
+    std.sys.Fs.rename(checkout, dest)?
+    flux.Package { dep: dep.clone(), manifest, dir, resolved_ref: sha }
+}

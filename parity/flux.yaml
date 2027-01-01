@@ -1,0 +1,5 @@
+name: cli_example
+scripts:
+  status:
+    description: Propagate the child exit code
+    run: exit 7

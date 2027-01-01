@@ -1,0 +1,213 @@
+namespace flux.hooks
+
+fn sha(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+fn absolute(path: str) -> bool {
+    if path.contains("\x00") { return false }
+    if std.os.target() == .Windows {
+        let p = path.replace("\\", "/")
+        return p.starts_with("//") || (p.len() >= 3 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' && p.byte(2) == '/')
+    }
+    path.starts_with("/")
+}
+
+fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let info = stat(path) ?? return false
+    info is .Some(i) && i.kind == .File
+}
+
+fn dep_paths(text: str, cwd: str) -> Set<str> fails { flux.Error } {
+    let start = text.find(": ") ?? fail error("invalid Dart hook depfile")
+    let end = text.len()
+    while end > start + 2 && (text.byte(end - 1) == 10 || text.byte(end - 1) == 13) { end -= 1 }
+    let paths = Set.new<str>()
+    let path = ""
+    let i = start + 2
+    let at = i
+    while i <= end {
+        if i < end && text.byte(i) != ' ' && text.byte(i) != '\\' { i += 1; continue }
+        path.push(text[at..i])
+        if i < end && text.byte(i) == '\\' {
+            i += 1
+            if i == end || (text.byte(i) != ' ' && text.byte(i) != '\\') { fail error("invalid escape in Dart hook depfile") }
+            path.push(text[i..i+1])
+        } else if !path.is_empty() {
+            let _ = paths.insert(if absolute(path) { path.clone() } else { std.path.join(cwd, path) })
+            path = ""
+        }
+        i += 1
+        at = i
+    }
+    if paths.is_empty() { fail error("Dart hook depfile reported no sources") }
+    paths
+}
+
+fn file_digest(path: str) -> str needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    if !is_file(path) { fail error("not a regular file: $path") }
+    flux.bundle.hash_file(path)?
+}
+
+// Empty is reserved for an absent dependency. Directory dependencies track entry names, not contents.
+fn fingerprint(path: str) -> str needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    flux.cancel.check()?
+    let info = stat(path)? ?? return ""
+    if info.kind == .File { return flux.bundle.hash_file(path)? }
+    if info.kind != .Dir { fail error("unsupported hook input $path") }
+    let names = Vec.new<str>()
+    for item in std.sys.Fs.list(path)? { names.push(item.name.clone()) }
+    names.sort()
+    sha("directory\x00${std.json.encode(names)}")
+}
+
+fn observe(mut inputs: Map<str, str>, path: str) needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let digest = fingerprint(path)?
+    if inputs.get_view(path) is .Some(previous) && previous != digest { fail error("hook file changed during preparation") }
+    inputs.insert(path.clone(), digest)
+}
+
+fn matches(inputs: Map<str, str>) -> bool needs { std.sys.Fs, flux.cancel.Console } {
+    for path in inputs.keys_view() {
+        let actual = fingerprint(path) ?? return false
+        if (inputs.get_view(path) ?? return false) != actual { return false }
+    }
+    true
+}
+
+fn feed(mut hash: std.crypto.Sha256, value: str) {
+    hash.update("${value.len()}:")
+    hash.update(value)
+}
+
+fn sdk_versions(sdk: flux.probe.Sdk) -> Vec<str> {
+    ["${sdk.root}/bin/cache/flutter.version.json", "${sdk.root}/bin/cache/dart-sdk/version"]
+}
+
+fn dart_identity(sdk: flux.probe.Sdk) -> str needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    let files = sdk_versions(sdk)
+    files.push(sdk.dart.clone())
+    for file in files { feed(mut hash, file); hash.update(file_digest(file)?) }
+    let bin = std.path.parent(sdk.dart) ?? fail error("missing Dart SDK bin directory")
+    for name in ["dartdev.dart.snapshot", "dartdev_aot.dart.snapshot", "kernel-service.dart.snapshot", "gen_kernel.dart.snapshot", "gen_kernel_aot.dart.snapshot"] {
+        let digest = fingerprint("$bin/snapshots/$name")?
+        if !digest.is_empty() { feed(mut hash, name); hash.update(digest) }
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+fn source_files(dir: str, mut parents: Set<str>, mut files: Set<str>)
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    flux.cancel.check()?
+    let real = std.sys.Fs.resolve(dir)?
+    if !parents.insert(real.clone()) { return }
+    for item in std.sys.Fs.list(dir)? {
+        let name = item.name
+        if name == ".dart_tool" || name == ".git" || name == ".flux-test.lock" { continue }
+        let path = "$dir/$name"
+        let info = stat(path)?
+        let .Some(meta) = info else {
+            if item.kind == .Symlink { continue }
+            fail error("hook source disappeared: $path")
+        }
+        if meta.kind == .Dir { source_files(path, mut parents, mut files)? }
+        else if meta.kind == .File { let _ = files.insert(path) }
+    }
+    let _ = parents.remove(real)
+}
+
+pub fn metadata(root: str) -> str needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    for file in ["package_config.json", "package_graph.json"] {
+        let path = "$root/.dart_tool/$file"
+        feed(mut hash, path)
+        hash.update(file_digest(path)?)
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+fn check_metadata(root: str, expected: str) needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error } {
+    flux.cancel.check()?
+    if expected.is_empty() || (metadata(root) ?? "") != expected { fail error("package metadata changed during build hook preparation") }
+}
+
+struct Basis { digest: str, dart: str, config: str }
+
+fn basis(root: str, sdk: flux.probe.Sdk, pubspec: str, types: Vec<str>, meta: str, env: Vec<str>, plan: Plan, workspace: str) -> Basis
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let dart = dart_identity(sdk)?
+    let tools = discover_tools(root, workspace)?
+    let config = config_json(types, tools.compiler)?
+    let hash = std.crypto.Sha256.new()
+    hash.update("flux-hooks-v1:$dart:${sha(pubspec)}:$meta")
+    feed(mut hash, config)
+    feed(mut hash, std.json.encode(env))
+    for path in tools.inputs { feed(mut hash, path); feed(mut hash, fingerprint(path)?) }
+    let sources = Set.new<str>()
+    let parents = Set.new<str>()
+    for package in plan.packages {
+        feed(mut hash, package.dir)
+        source_files(package.dir, mut parents, mut sources)?
+    }
+    let sorted = Vec.new<str>()
+    for path in sources.items_view() { sorted.push(path.clone()) }
+    sorted.sort()
+    for path in sorted { feed(mut hash, path); hash.update(file_digest(path)?) }
+    Basis { digest: std.enc.hex_32(hash.finish()), dart, config }
+}
+
+// A post-compile digest cannot tell which bytes the compiler read. Follow links before ..
+// and check each traversed directory, including the canonical file's ancestors.
+fn trace(path: str, start: std.time.Timestamp, mut checked: Set<str>, depth: u64) -> str
+    needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    if depth > 40 { fail error("too many nested hook dependency links") }
+    if checked.contains(path) { return path.clone() }
+    let parent = std.path.parent(path) ?? ""
+    let node = path.clone()
+    if !parent.is_empty() && parent != path && !(std.os.target() == .Windows && parent.ends_with(":")) {
+        let base = trace(parent, start, mut checked, depth)?
+        if path.ends_with("/.") { return base }
+        if path.ends_with("/..") {
+            if std.os.target() == .Windows { fail error("cannot verify Windows dependency link with parent traversal") }
+            return std.path.parent(base) ?? base.clone()
+        }
+        node = std.path.join(base, std.path.file_name(path) ?? fail error("invalid hook dependency path"))
+    }
+    let info = std.sys.Fs.lstat(node)?
+    if info.changed >= start { fail error("hook dependency changed: $node") }
+    if info.kind == .Symlink {
+        let target = std.sys.Fs.read_link(node)?
+        let base = std.path.parent(node) ?? fail error("missing hook link parent")
+        let link = if absolute(target) { target.clone() } else { std.path.join(base, target) }
+        return trace(link, start, mut checked, depth + 1)?
+    }
+    if node == path { let _ = checked.insert(node.clone()) }
+    node
+}
+
+fn stable_inputs(observed: Map<str, str>, compiler: Set<str>, known: Map<str, str>, start: std.time.Timestamp, verbose: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, flux.cancel.Console } fails { flux.Error } {
+    if !matches(observed) { return false }
+    let checked = Set.new<str>()
+    for path in observed.keys_view() {
+        flux.cancel.check()?
+        if known.get_view(path) is .Some(before) {
+            if (observed.get_view(path) ?? return false) != before { return false }
+            if !compiler.contains(path) { continue }
+        }
+        if compiler.contains(path) && !is_file(path) { return false }
+        let canonical = std.sys.Fs.resolve(path) ?? return false
+        let spelling = if std.os.target() == .Windows { path.replace("\\", "/") } else { path.clone() }
+        let route = trace(spelling, start, mut checked, 0) ?? ""
+        if route.is_empty() || (std.sys.Fs.resolve(route) ?? "") != canonical {
+            if verbose { std.sys.Stdio.eprintln("flux: could not verify unchanged hook compiler path: $path") }
+            return false
+        }
+    }
+    true
+}

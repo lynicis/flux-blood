@@ -1,0 +1,270 @@
+namespace flux.dart
+
+// A cell holds one captured binding; frames list cell ids. Capturing copies the
+// frame (cheap u64 list) so existing cells stay shared and mutable, while later
+// declarations in the enclosing frame never collide with the callback's own slots.
+struct DartVm {
+    paths: Vec<str>
+    cells: Vec<Option<flux.syntax.Value>>
+    frames: Vec<Vec<u64>>
+    tests: Vec<DartCase>
+    groups: Vec<DartGroup>
+    group: u64
+    steps: u64
+    registering: bool
+}
+
+struct DartCase { name: str, group: u64, body: u64, captures: u64 }
+
+struct DartGroup { parent: Option<u64>, name: str, setups: Vec<(u64, u64)> }
+
+const DART_STEP_LIMIT: u64 = 1_000_000
+const DART_CALL_DEPTH_LIMIT: u64 = 64
+
+pub fn run(program: Program, libraries: Vec<flux.syntax.Library>) -> bool needs { std.sys.Stdio } fails { flux.Error, std.sys.IoError } {
+    let entry = program.modules[0]
+    let entry_library = libraries[entry.source]
+    let found: Option<u64> = .None
+    for index in 0..entry_library.functions.len() {
+        if found.is_none() && entry_library.functions[index].name == "main" { found = .Some(index) }
+    }
+    let main = found ?? fail flux.syntax.diagnostic(entry.path, 1, "expected `void main()` in test suite")
+    let function = entry_library.functions[main]
+    if function.result != "void" || !function.params.is_empty() {
+        fail flux.syntax.diagnostic(entry.path, function.line, "expected `void main()` in test suite")
+    }
+
+    let src = DartSource { modules: program.modules.view_of(), libraries: libraries.view_of() }
+    let compiled = dart_compile(src, main)?
+    let bodies = compiled.view_of()
+    let paths = Vec.with_capacity<str>(program.modules.len())
+    for module in program.modules { paths.push(module.path.clone()) }
+    let vm = DartVm {
+        paths,
+        cells: Vec.new<Option<flux.syntax.Value>>(),
+        frames: Vec.new<Vec<u64>>(),
+        tests: Vec.new<DartCase>(),
+        groups: [DartGroup { parent: .None, name: "", setups: Vec.new<(u64, u64)>() }],
+        group: 0, steps: DART_STEP_LIMIT, registering: true,
+    }
+    let frame = dart_frame(mut vm, [])
+    dart_execute(mut vm, bodies, 0, frame, main, 0)?
+    vm.registering = false
+    let tests = std.mem.take(mut vm.tests)
+    if tests.is_empty() {
+        fail flux.syntax.diagnostic(entry.path, function.line, "no tests registered")
+    }
+    let passed = true
+    for case in tests {
+        vm.steps = DART_STEP_LIMIT
+        let name = dart_escape_debug(case.name)
+        let ok = try { let _ = dart_run_test(mut vm, bodies, case)?; true } catch {
+            flux.Error { message, .. } => {
+                std.sys.Stdio.write_out("[FAIL] $name (${vm.paths[0]})\n")?
+                std.sys.Stdio.write_err_bytes("$message\n")?
+                false
+            },
+        }
+        if ok { std.sys.Stdio.write_out("[PASS] $name (${vm.paths[0]})\n")? } else { passed = false }
+    }
+    passed
+}
+
+// Matches Rust's str::escape_debug: quotes, backslash and controls escaped, printable text verbatim.
+fn dart_escape_debug(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 9 { out.push("\\t") } else if c == 10 { out.push("\\n") } else if c == 13 { out.push("\\r") }
+        else if c == 34 { out.push("\\\"") } else if c == 39 { out.push("\\'") } else if c == 92 { out.push("\\\\") }
+        else if c == 0 { out.push("\\0") }
+        else if std.text.char_width(c) == 0 || (c > 127 && std.text.is_whitespace(c))
+            || c == 0xad || (c >= 0xe000 && c <= 0xf8ff) || c >= 0xf0000 {
+            out.push("\\u{")
+            std.text.push_hex_u64(mut out, c.to_u64(), 1)
+            out.push("}")
+        } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+fn dart_frame(mut vm: DartVm, args: [flux.syntax.Value]) -> u64 {
+    let frame = vm.frames.len()
+    let cells = Vec.new<u64>()
+    for arg in args {
+        let cell = vm.cells.len()
+        vm.cells.push(.Some(arg.clone()))
+        cells.push(cell)
+    }
+    vm.frames.push(cells)
+    frame
+}
+
+fn dart_snapshot(mut vm: DartVm, frame: u64) -> u64 {
+    let copy = vm.frames.len()
+    vm.frames.push(vm.frames[frame].clone())
+    copy
+}
+
+fn dart_execute(mut vm: DartVm, bodies: [Vec<DartInstruction>], module: u64, frame: u64, code: u64, depth: u64) -> flux.syntax.Value fails { flux.Error } {
+    if depth >= DART_CALL_DEPTH_LIMIT {
+        let line = if bodies[code].is_empty() { 1u64 } else { bodies[code][0].line }
+        fail flux.syntax.diagnostic(vm.paths[module], line, "Dart call depth limit exceeded")
+    }
+    let stack = Vec.new<flux.syntax.Value>()
+    for instruction in bodies[code].view_of() {
+        if vm.steps == 0 {
+            fail flux.syntax.diagnostic(vm.paths[module], instruction.line, "execution step limit exceeded")
+        }
+        vm.steps -= 1
+        let outcome = dart_step(mut vm, bodies, module, frame, mut stack, instruction.op, instruction.line, depth)?
+        if outcome is .Some(value) { return value }
+    }
+    .Void
+}
+
+fn dart_step(mut vm: DartVm, bodies: [Vec<DartInstruction>], module: u64, frame: u64, mut stack: Vec<flux.syntax.Value>, op: DartCode, line: u64, depth: u64) -> Option<flux.syntax.Value> fails { flux.Error } {
+    match op {
+        .Push { value } => stack.push(value.clone()),
+        .Load { slot } => {
+            let cell = vm.frames[frame][slot]
+            let value = vm.cells[cell].clone()
+            let .Some(v) = value else { fail flux.syntax.diagnostic(vm.paths[module], line, "late local read before initialization") }
+            stack.push(v)
+        },
+        .Store => {
+            let value = stack.pop() ?? .Void
+            let cell = vm.cells.len()
+            vm.cells.push(.Some(value))
+            vm.frames[frame].push(cell)
+        },
+        .DeclareLate => {
+            let cell = vm.cells.len()
+            vm.cells.push(.None)
+            vm.frames[frame].push(cell)
+        },
+        .Assign { slot } => {
+            let value = stack.pop() ?? .Void
+            vm.cells[vm.frames[frame][slot]] = .Some(value)
+        },
+        .Discard => { let _ = stack.pop() ?? .Void },
+        .Return => return .Some(stack.pop() ?? .Void),
+        .Negate => {
+            let n = match stack.pop() ?? .Void { .Int { n } => n, _ => fail flux.syntax.diagnostic(vm.paths[module], line, "compiled integer operand") }
+            let neg = try { std.i64.checked_neg(n)? } catch { _ => fail flux.syntax.diagnostic(vm.paths[module], line, "integer overflow") }
+            stack.push(.Int { n: neg })
+        },
+        .Not => {
+            match stack.pop() ?? .Void { .Bool { b } => stack.push(.Bool { b: !b }), _ => fail flux.syntax.diagnostic(vm.paths[module], line, "compiled boolean operand") }
+        },
+        .Binary { op } => {
+            let right = stack.pop() ?? .Void
+            let left = stack.pop() ?? .Void
+            match op {
+                .Eq => stack.push(.Bool { b: left == right }),
+                .Ne => stack.push(.Bool { b: left != right }),
+                _ => {
+                    let l = match left { .Int { n } => n, _ => fail flux.syntax.diagnostic(vm.paths[module], line, "compiled integer operand") }
+                    let r = match right { .Int { n } => n, _ => fail flux.syntax.diagnostic(vm.paths[module], line, "compiled integer operand") }
+                    match op {
+                        .Add => { let n = try { std.i64.checked_add(l, r)? } catch { _ => fail flux.syntax.diagnostic(vm.paths[module], line, "integer overflow") }; stack.push(.Int { n }) },
+                        .Sub => { let n = try { std.i64.checked_sub(l, r)? } catch { _ => fail flux.syntax.diagnostic(vm.paths[module], line, "integer overflow") }; stack.push(.Int { n }) },
+                        .Mul => { let n = try { std.i64.checked_mul(l, r)? } catch { _ => fail flux.syntax.diagnostic(vm.paths[module], line, "integer overflow") }; stack.push(.Int { n }) },
+                        .Modulo => {
+                            if r == 0 { fail flux.syntax.diagnostic(vm.paths[module], line, "modulo by zero") }
+                            // i64::MIN % -1 would overflow in Rust; Dart's % is Euclidean (non-negative).
+                            let n = if r == -1 { 0 } else {
+                                let rem = std.i64.rem_floor(l, r)
+                                // rem_floor keeps the dividend's sign; shift by |r| when negative.
+                                if rem < 0 {
+                                    if r < 0 { std.i64.checked_sub(rem, r) ?? rem } else { std.i64.checked_add(rem, r) ?? rem }
+                                } else { rem }
+                            }
+                            stack.push(.Int { n })
+                        },
+                        _ => fail flux.syntax.diagnostic(vm.paths[module], line, "compiled binary operand"),
+                    }
+                },
+            }
+        },
+        .Call { module: target, code: callee, argc } => {
+            let args = Vec.new<flux.syntax.Value>()
+            for _ in 0..argc { args.push(stack.pop() ?? .Void) }
+            args.reverse()
+            let mark = vm.cells.len()
+            let callee_frame = dart_frame(mut vm, args.view_of())
+            defer {
+                // A registration inside the call may have captured its locals.
+                if vm.frames.len() == callee_frame + 1 {
+                    vm.frames.truncate(callee_frame)
+                    vm.cells.truncate(mark)
+                }
+            }
+            let result = dart_execute(mut vm, bodies, target, callee_frame, callee, depth + 1)?
+            stack.push(result)
+        },
+        .Register { .. } | .Group { .. } | .SetUp { .. } if !vm.registering => {
+            fail flux.syntax.diagnostic(vm.paths[module], line, "registration is closed after tests start running")
+        },
+        .Register { code } => {
+            let name = match stack.pop() ?? .Void { .String { s } => s.clone(), _ => fail flux.syntax.diagnostic(vm.paths[module], line, "compiled test description") }
+            let group = vm.groups[vm.group]
+            let full = if group.parent.is_some() { "${group.name} $name" } else { name }
+            let captures = dart_snapshot(mut vm, frame)
+            vm.tests.push(DartCase { name: full, group: vm.group, body: code, captures })
+            stack.push(.Void)
+        },
+        .Group { code } => {
+            let name = match stack.pop() ?? .Void { .String { s } => s.clone(), _ => fail flux.syntax.diagnostic(vm.paths[module], line, "compiled group description") }
+            let group = vm.groups[vm.group]
+            let full = if group.parent.is_some() { "${group.name} $name" } else { name }
+            let captures = dart_snapshot(mut vm, frame)
+            let parent = vm.group
+            vm.group = vm.groups.len()
+            vm.groups.push(DartGroup { parent: .Some(parent), name: full, setups: Vec.new<(u64, u64)>() })
+            let _ = dart_execute(mut vm, bodies, module, captures, code, depth + 1)?
+            vm.group = parent
+            stack.push(.Void)
+        },
+        .SetUp { code } => {
+            let captures = dart_snapshot(mut vm, frame)
+            vm.groups[vm.group].setups.push((code, captures))
+            stack.push(.Void)
+        },
+        .Expect => {
+            if vm.registering { fail flux.syntax.diagnostic(vm.paths[module], line, "`expect` is only supported inside test or setup callbacks") }
+            let expected = stack.pop() ?? .Void
+            let actual = stack.pop() ?? .Void
+            if actual != expected { fail flux.syntax.diagnostic(vm.paths[module], line, "expected ${expected.display()}, got ${actual.display()}") }
+            stack.push(.Void)
+        },
+    }
+    .None
+}
+
+fn callback(mut vm: DartVm, bodies: [Vec<DartInstruction>], frame: u64, code: u64) -> flux.syntax.Value fails { flux.Error } {
+    let slots = vm.frames[frame].len()
+    let cells = vm.cells.len()
+    // Registration is closed; retain writes to captured cells, not invocation-local slots.
+    defer {
+        vm.frames[frame].truncate(slots)
+        vm.cells.truncate(cells)
+    }
+    dart_execute(mut vm, bodies, 0, frame, code, 0)?
+}
+
+fn dart_run_test(mut vm: DartVm, bodies: [Vec<DartInstruction>], case: DartCase) -> flux.syntax.Value fails { flux.Error } {
+    let chain = Vec.new<u64>()
+    let next: Option<u64> = .Some(case.group)
+    while next is .Some(id) {
+        chain.push(id)
+        next = vm.groups[id].parent
+    }
+    chain.reverse()
+    for group in chain {
+        for i in 0..vm.groups[group].setups.len() {
+            let setup = vm.groups[group].setups[i]
+            let _ = callback(mut vm, bodies, setup.1, setup.0)?
+        }
+    }
+    callback(mut vm, bodies, case.captures, case.body)?
+}

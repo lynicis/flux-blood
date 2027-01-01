@@ -1,0 +1,192 @@
+namespace flux.hooks
+
+struct Toolchain { inputs: Vec<str> = [], compiler: str = "" }
+struct Apple { xcrun: str = "", identity: str = "" }
+const SETTINGS: str = "SDKSettings.json"
+const PLIST: str = "SDKSettings.plist"
+const SYSTEM: str = "System/Library/CoreServices/SystemVersion.plist"
+
+fn on_path(root: str, name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for part in path.split(":") {
+        let file = std.path.join(std.path.join(root, part), name)
+        if is_file(file) { return .Some(file) }
+    }
+    .None
+}
+
+fn invoke(root: str, workspace: str, program: str, move args: Vec<str>, deadline: u64) -> std.sys.Exit
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.cwd = root.clone()
+    command.args = move args
+    run(command, workspace, deadline, "")?
+}
+
+fn tool_path(root: str, workspace: str, program: str, move args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let status = invoke(root, workspace, program, move args, std.sys.Clock.now() + 5000000000)?
+    if status != (std.sys.Exit.Code { code: 0 }) { return "" }
+    let text = std.sys.Fs.read_text("$workspace/hooks.stdout") ?? fail error("invalid output from $program")
+    let path = text.trim()
+    if absolute(path) { path } else { "" }
+}
+
+// Compiler discovery is optional. Installation commands, by contrast, must run successfully.
+fn locate(root: str, workspace: str, program: str, move args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error } {
+    let path = tool_path(root, workspace, program, move args) ?? ""
+    flux.cancel.check()?
+    path
+}
+
+fn windows_tools(root: str, workspace: str) -> Toolchain
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error } {
+    let result = Toolchain {}
+    let programs = std.sys.Env.var("ProgramFiles(x86)") ?? return result
+    let kits = "$programs/Windows Kits/10"
+    result.inputs = ["$kits/Include", "$kits/Lib"]
+    let program = "$programs/Microsoft Visual Studio/Installer/vswhere.exe"
+    if !is_file(program) { return result }
+    result.inputs.push(program.clone())
+    let host = arch()?
+    let component = if host == "arm64" { "ARM64" } else { "x86.x64" }
+    let install = locate(root, workspace, program, ["-products", "*", "-version", "[16.0,)", "-requires",
+        "Microsoft.VisualStudio.Component.VC.Tools.$component", "-latest", "-property", "installationPath", "-utf8"])?
+    if install.is_empty() { return result }
+    let aux = "$install/VC/Auxiliary/Build"
+    let file = "$aux/Microsoft.VCToolsVersion.default.txt"
+    let text = std.sys.Fs.read_text(file) ?? return result
+    let version = text.trim()
+    if version.is_empty() { return result }
+    for i in 0..version.len() {
+        if version.byte(i) != '.' && !std.text.is_ascii_digit(version.byte(i)) { return result }
+    }
+    let dir = "$install/VC/Tools/MSVC/$version/bin/Host${host}/$host"
+    let cc = "$dir/cl.exe"
+    let ar = "$dir/lib.exe"
+    let ld = "$dir/link.exe"
+    let script = if host == "arm64" { "$aux/vcvarsarm64.bat" } else { "$aux/vcvars64.bat" }
+    if is_file(cc) && is_file(ar) && is_file(ld) && is_file(script) {
+        result.compiler = "{\"cc\":${std.json.encode(cc)},\"ar\":${std.json.encode(ar)},\"ld\":${std.json.encode(ld)},\"windows\":{\"developer_command_prompt\":{\"script\":${std.json.encode(script)},\"arguments\":[]}}}"
+        for path in [cc, ar, ld, script, "$aux/vcvarsall.bat", file] { result.inputs.push(path.clone()) }
+    }
+    result
+}
+
+fn discover_tools(root: str, workspace: str) -> Toolchain
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error } {
+    if std.os.target() == .Windows { return windows_tools(root, workspace)? }
+    let result = Toolchain {}
+    if std.os.target() == .Linux {
+        for name in ["cc", "clang", "gcc", "c++", "clang++", "g++", "ar", "ld"] {
+            if on_path(root, name) is .Some(path) { result.inputs.push(path.clone()) }
+        }
+        return result
+    }
+    if std.os.target() != .MacOs { return result }
+    let xcrun = on_path(root, "xcrun") ?? return result
+    result.inputs.push(xcrun.clone())
+    let sdk = locate(root, workspace, xcrun, ["--show-sdk-path", "--sdk", "macosx"])?
+    if !sdk.is_empty() {
+        for name in [SETTINGS, PLIST, SYSTEM] { result.inputs.push("$sdk/$name") }
+        result.inputs.push(sdk)
+    }
+    let cc = locate(root, workspace, xcrun, ["--find", "clang"])?
+    let ar = locate(root, workspace, xcrun, ["--find", "ar"])?
+    let ld = locate(root, workspace, xcrun, ["--find", "ld"])?
+    if is_file(cc) && is_file(ar) && is_file(ld) {
+        result.compiler = "{\"cc\":${std.json.encode(cc)},\"ar\":${std.json.encode(ar)},\"ld\":${std.json.encode(ld)}}"
+        result.inputs.push(cc)
+        result.inputs.push(ar)
+        result.inputs.push(ld)
+    }
+    result
+}
+
+fn apple_file(mut hash: std.crypto.Sha256, path: str) needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let canonical = std.sys.Fs.resolve(path)?
+    feed(mut hash, path)
+    feed(mut hash, canonical)
+    hash.update(file_digest(canonical)?)
+}
+
+fn apple_tools(root: str, workspace: str) -> Apple
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let message = "Apple native installation tools are unavailable"
+    let xcrun = on_path(root, "xcrun") ?? fail unsupported(message)
+    let hash = std.crypto.Sha256.new()
+    hash.update("--force --sign - --timestamp=none")
+    apple_file(mut hash, xcrun)?
+    for key in ["DEVELOPER_DIR", "TOOLCHAINS", "SDKROOT"] { feed(mut hash, std.sys.Env.var(key) ?? "") }
+    for tool in ["lipo", "otool", "install_name_tool", "codesign"] {
+        let path = tool_path(root, workspace, xcrun, ["--find", tool.clone()])?
+        if !is_file(path) { fail unsupported("$message: missing $tool") }
+        apple_file(mut hash, path)?
+    }
+    let sdk = tool_path(root, workspace, xcrun, ["--show-sdk-path", "--sdk", "macosx"])?
+    if sdk.is_empty() { fail unsupported(message) }
+    // Command Line Tools provides an SDK but not necessarily a platform bundle.
+    let platform_dir = tool_path(root, workspace, xcrun, ["--show-sdk-platform-path", "--sdk", "macosx"])?
+    for dir in [sdk.clone(), platform_dir] {
+        if !dir.is_empty() { feed(mut hash, dir); feed(mut hash, std.sys.Fs.resolve(dir)?) }
+    }
+    for name in [SETTINGS, PLIST, SYSTEM] {
+        let path = "$sdk/$name"
+        if std.sys.Fs.exists(path)? { apple_file(mut hash, path)? }
+    }
+    Apple { xcrun, identity: std.enc.hex_32(hash.finish()) }
+}
+
+fn install_names(output: str, path: str) -> Vec<str> fails { flux.Error } {
+    let names = Vec.new<str>()
+    let lines = output.lines()
+    let i = 0u64
+    while i < lines.len() {
+        let header = lines[i]
+        if header != "$path:" && !(header.starts_with("$path (architecture ") && header.ends_with("):")) { fail error("unexpected otool -D output for $path") }
+        if i + 1 >= lines.len() || lines[i+1].is_empty() { fail error("otool -D did not report an install name") }
+        names.push(lines[i+1].clone())
+        i += 2
+    }
+    if names.is_empty() { fail error("otool -D did not report an install name") }
+    names
+}
+
+fn apple_command(root: str, workspace: str, xcrun: str, move args: Vec<str>, deadline: u64) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let tool = args[0].clone()
+    let status = invoke(root, workspace, xcrun, move args, deadline)?
+    if status != (std.sys.Exit.Code { code: 0 }) {
+        let err = std.text.from_utf8_lossy(std.sys.Fs.read("$workspace/hooks.stderr")?)
+        fail error("xcrun $tool exited with ${exit_reason(status)}\n$err")
+    }
+    std.sys.Fs.read_text("$workspace/hooks.stdout") ?? fail error("invalid output from xcrun $tool")
+}
+
+fn apple_install(root: str, workspace: str, tools: Apple, dir: str, libraries: Vec<Library>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 120000000000
+    let names = Map.new<str, str>()
+    for library in libraries {
+        let dest = "$dir/${library.name}"
+        if std.sys.Fs.exists(dest)? { fail error("conflicting native library destination $dest") }
+        let _ = apple_command(root, workspace, tools.xcrun, ["lipo", "-create", "-output", dest.clone(), library.source.clone()], deadline)?
+        let output = apple_command(root, workspace, tools.xcrun, ["otool", "-D", dest.clone()], deadline)?
+        for name in install_names(output, dest)? { names.insert(name.clone(), dest.clone()) }
+    }
+    // Collect every old install ID before changing any dependency's load commands.
+    for library in libraries {
+        let dest = "$dir/${library.name}"
+        let args: Vec<str> = ["install_name_tool", "-id", dest.clone()]
+        for old in names.keys_view() {
+            args.push("-change")
+            args.push(old.clone())
+            args.push(names.get(old) ?? fail error("missing install name $old"))
+        }
+        args.push(dest.clone())
+        let _ = apple_command(root, workspace, tools.xcrun, move args, deadline)?
+        let _ = apple_command(root, workspace, tools.xcrun, ["codesign", "--force", "--sign", "-", "--timestamp=none", dest], deadline)?
+    }
+    if apple_tools(root, workspace)?.identity != tools.identity { fail error("Apple native installation tools changed during preparation") }
+}

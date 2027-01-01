@@ -1,0 +1,240 @@
+namespace flux
+
+struct Options {
+    command: str = ""
+    directory: str = ""
+    verbose: bool = false
+    args: Vec<str> = []
+    help: bool = false
+    version: bool = false
+}
+
+// These Flutter switches consume even an option-looking value or a literal --.
+pub fn takes_value(arg: str) -> bool {
+    match arg {
+        "--name" | "--plain-name" | "--tags" | "--exclude-tags" | "--preset"
+        | "--coverage-path" | "--coverage-package" | "--concurrency" | "--platform"
+        | "--test-randomize-ordering-seed" | "--total-shards" | "--shard-index"
+        | "--reporter" | "--file-reporter" | "--timeout" | "--frontend-server-starter-path"
+        | "--enable-experiment" | "--dart-define" | "--dart-define-from-file"
+        | "--device-user" | "--flavor" | "--dds-port" | "--wrap-column" | "--device-id"
+        | "--packages" | "--local-engine-src-path" | "--local-engine" | "--local-engine-host"
+        | "--local-web-sdk" | "--debug-logs-dir" | "-n" | "-t" | "-x" | "-P" | "-j" | "-r" | "-d" => true,
+        _ => false,
+    }
+}
+
+fn argument_error(reason: str) -> Error {
+    Error { message: "$reason\n\nFor more information, try '--help'.", code: 2 }
+}
+
+fn usage_error(cmd: str, seen: Vec<str>, reason: str, required: bool) -> Error {
+    let flags = if seen.is_empty() && !required { "[OPTIONS]" } else { std.text.join(seen, " ") }
+    argument_error("$reason\n\n${usage(cmd, flags)}")
+}
+
+fn option_value(argv: Vec<str>, mut index: u64, flag: str, start: u64) -> str fails { Error } {
+    let arg = argv[index - 1]
+    let tail = arg[start..arg.len()]
+    let label = "$flag${value_label(flag)}"
+    let value = if tail.starts_with("=") { tail[1..tail.len()].clone() }
+    else if !tail.is_empty() { tail.clone() }
+    else if index < argv.len() && (!argv[index].starts_with("-") || argv[index] == "-") {
+        index += 1
+        argv[index - 1].clone()
+    } else {
+        fail argument_error("a value is required for '$label' but none was supplied")
+    }
+    if flag == "--directory" && value.is_empty() {
+        fail argument_error("a value is required for '$label' but none was supplied")
+    }
+    if flag == "--dart-version" {
+        let why = flux.version.invalid_reason(value)
+        if !why.is_empty() { fail argument_error("invalid value '$value' for '$label': $why") }
+    }
+    if flag == "--limit" {
+        try { let _ = std.num.parse_u64(value)? } catch {
+            std.Malformed { .. } => fail argument_error("invalid value '$value' for '$label': invalid digit found in string"),
+            std.Overflow { .. } => fail argument_error("invalid value '$value' for '$label': number too large to fit in target type"),
+        }
+    }
+    value
+}
+
+// Match the reference parser's Jaro suggestions. All known spellings are ASCII.
+fn similar(input: str, choices: Vec<str>, prefix: u64) -> str {
+    let best = 0.7
+    let suggestion = ""
+    let n = input.len() - prefix
+    if n == 0 { return "" }
+    for choice in choices {
+        let m = choice.len() - prefix
+        let width = if n > m { n } else { m }
+        let radius = if width < 4 { 0u64 } else { width / 2 - 1 }
+        let taken = Vec.zeroed_u8(m)
+        let matched: Vec<u8> = []
+        for i in 0..n {
+            let start = if i > radius { i - radius } else { 0u64 }
+            if start >= m { break }
+            let end = if i + radius < m { i + radius + 1 } else { m }
+            for j in start..end {
+                if taken[j] == 0 && input.byte(i + prefix) == choice.byte(j + prefix) {
+                    taken[j] = 1
+                    matched.push(choice.byte(j + prefix))
+                    break
+                }
+            }
+        }
+        if matched.is_empty() { continue }
+        let k = 0u64
+        let different = 0u64
+        for j in 0..m {
+            if taken[j] == 0 { continue }
+            if matched[k] != choice.byte(j + prefix) { different += 1 }
+            k += 1
+        }
+        let hits = k.to_f64()
+        let score = (hits/n.to_f64() + hits/m.to_f64() + 1.0 - (different/2).to_f64()/hits) / 3.0
+        if score > best { best = score; suggestion = choice.clone() }
+    }
+    suggestion
+}
+
+fn flag_label(flag: str) -> str {
+    if flag == "--verbose" { "--verbose..." } else { "$flag${value_label(flag)}" }
+}
+
+fn parse(argv: Vec<str>) -> Options fails { Error } {
+    let opts = Options {}
+    if argv.is_empty() { return opts }
+    let seen: Vec<str> = []
+    let literal = false
+    let has_directory = false
+    let count = 0u64
+    let i = 0u64
+    while i < argv.len() {
+        let arg = argv[i]
+        i += 1
+        let cmd = opts.command
+        if opts.help { fail usage_error(cmd, [], "unrecognized subcommand '$arg'", false) }
+        if cmd == "help" {
+            if !COMMANDS.split(" ").contains(arg) { fail usage_error("", [], "unrecognized subcommand '$arg'", false) }
+            opts.command = arg.clone()
+            opts.help = true
+            continue
+        }
+        if cmd == "test" && takes_value(arg) {
+            opts.args.push(arg.clone())
+            if i < argv.len() { opts.args.push(argv[i].clone()); i += 1 }
+            continue
+        }
+        if !literal && arg == "--" {
+            if cmd == "test" || cmd == "run" {
+                for j in (i - 1)..argv.len() { opts.args.push(argv[j].clone()) }
+                break
+            }
+            if cmd == "get" || cmd == "add" || cmd == "remove" || cmd == "upgrade" || cmd == "search" || cmd == "info" {
+                opts.args.push("--")
+            }
+            literal = true
+            continue
+        }
+        if !literal {
+            let split = arg.find("=") ?? arg.len()
+            let key = arg[0..split]
+            let short = arg.starts_with("-v") || arg.starts_with("-C") || (cmd != "test" && (arg.starts_with("-h") || arg.starts_with("-V")))
+            if cmd == "run" && count > 0 && short {
+                for ch in arg[1..arg.len()].chars() {
+                    if ch != 'v' && ch != 'C' && ch != 'h' { short = false; break }
+                }
+            }
+            let at = 1u64
+            if short {
+                while at < arg.len() && arg.byte(at) == 118 { at += 1 }
+                if at == arg.len() { opts.verbose = true; continue }
+                if cmd != "test" && arg.byte(at) == 104 { opts.help = true; return opts }
+                if cmd.is_empty() && arg.byte(at) == 86 { opts.version = true; return opts }
+            }
+            let directory = short && arg.byte(at) == 67
+            if directory || key == "--directory" {
+                if has_directory { fail usage_error(cmd, [], "the argument '--directory <PATH>' cannot be used multiple times", false) }
+                has_directory = true
+                let start = if directory { at + 1 } else { split }
+                opts.directory = option_value(argv, mut i, "--directory", start)?
+                if directory && at > 1 { opts.verbose = true }
+                continue
+            }
+            if arg == "--verbose" { opts.verbose = true; continue }
+            if cmd == "test" { opts.args.push(arg.clone()); continue }
+            if arg == "--help" { opts.help = true; return opts }
+            if cmd.is_empty() && arg == "--version" { opts.version = true; return opts }
+            let options = switches(cmd)
+            options.push("--directory")
+            options.push("--verbose")
+            options.push("--help")
+            if cmd.is_empty() { options.push("--version") }
+            if options.contains(key) {
+                let label = flag_label(key)
+                if seen.contains(label) {
+                    fail usage_error(cmd, [], "the argument '$label' cannot be used multiple times", false)
+                }
+                seen.push(label.clone())
+                opts.args.push(key.clone())
+                if !value_label(key).is_empty() {
+                    opts.args.push(option_value(argv, mut i, key, split)?)
+                } else if split < arg.len() {
+                    let extra = arg[split + 1..arg.len()]
+                    fail usage_error(cmd, seen, "unexpected value '$extra' for '$label' found; no more were expected", false)
+                }
+                continue
+            }
+            if arg.starts_with("-") && arg.len() > 1 && !(cmd == "run" && count > 0) {
+                let why = "unexpected argument '$arg' found"
+                let tips = false
+                if key.starts_with("--") {
+                    let near = similar(key, options, 2)
+                    if !near.is_empty() {
+                        why.push("\n\n  tip: a similar argument exists: '$near'")
+                        seen.push(flag_label(near))
+                        tips = true
+                    }
+                }
+                if !cmd.is_empty() && !operands(cmd).is_empty() {
+                    if !tips { why.push("\n") }
+                    why.push("\n  tip: to pass '$arg' as a value, use '-- $arg'")
+                }
+                fail usage_error(cmd, seen, why, count > 0)
+            }
+        }
+        if cmd.is_empty() {
+            let commands = COMMANDS.split(" ")
+            if !commands.contains(arg) {
+                let why = "unrecognized subcommand '$arg'"
+                let near = similar(arg, commands, 0)
+                if !near.is_empty() { why.push("\n\n  tip: a similar subcommand exists: '$near'") }
+                fail usage_error("", [], why, false)
+            }
+            if literal {
+                fail usage_error("", [], "unexpected argument '$arg' found\n\n  tip: subcommand '$arg' exists; to use it, remove the '--' before it", false)
+            }
+            opts.command = arg.clone()
+            has_directory = false
+            continue
+        }
+        if operands(cmd).is_empty() || (cmd == "info" && count > 0) {
+            fail usage_error(cmd, seen, "unexpected argument '$arg' found", false)
+        }
+        opts.args.push(arg.clone())
+        count += 1
+        if cmd == "run" && count == 2 { literal = true }
+    }
+    if opts.command == "help" && !opts.help { opts.command = ""; opts.help = true }
+    if !opts.help && opts.command.is_empty() {
+        fail usage_error("", [], "'flux' requires a subcommand but one was not provided\n  [subcommands: ${COMMANDS.replace(" ", ", ")}]", false)
+    }
+    let required = operands(opts.command)
+    if !opts.help && required.starts_with("<") && count == 0 {
+        fail usage_error(opts.command, seen, "the following required arguments were not provided:\n  $required", true)
+    }
+    opts
+}

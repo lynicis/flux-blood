@@ -1,0 +1,155 @@
+namespace flux.project
+
+test "manifest resolves aliased path and distinguishes root dev from overrides" {
+    let manifest = flux.project.parse("name: app\nenvironment: {sdk: '^3.0.0'}\ndependencies:\n  base: &base {path: ../base}\ndev_dependencies: {helper: *base}\ndependency_overrides: {base: {hosted: {url: 'http://localhost:8000/repo/'}, version: any}}\n", "/workspace/app")?
+    let base = manifest.deps.get(0)?
+    let dev = manifest.deps.get(1)?
+    assert base.path.replace("\\", "/") == "/workspace/app/../base"
+    assert !base.dev
+    assert dev.dev
+    assert dev.path == base.path
+    assert (manifest.overrides.get(0)?).url == "http://localhost:8000/repo"
+    assert flux.project.parse("name: legacy\n", "/workspace")?.sdk == ""
+}
+
+test "manifest rejects invalid source and constraint inputs" {
+    for text in ["name: ../escape", "name: app\ndependencies: [x]", "name: app\ndependencies: {a: {git: {tag_pattern: v*, url: foo}}}", "name: app\nenvironment: {sdk: bad}", "name: app\ndependencies: {a: any, a: ^1.0.0}", "name: app\ndependencies: {a: *unbound}"] {
+        let result: Option<flux.Manifest> = try flux.project.parse(text, "/workspace")
+        assert result.is_none()
+    }
+}
+
+test "hosted directories encode non-default ports without path traversal" {
+    assert flux.project.cache_dir("/cache", "my_pkg", "1.2.3", "https://user:secret@EXAMPLE.COM:8443/repo/").replace("\\", "/") == "/cache/hosted/example.com_8443/my_pkg-1.2.3"
+    assert flux.project.cache_dir("/cache", "my_pkg", "1.2.3", "https://Example.COM:443/repo").replace("\\", "/") == "/cache/hosted/example.com/my_pkg-1.2.3"
+    assert !flux.project.cache_dir("/cache", "my_pkg", "1.2.3", "../..").replace("\\", "/").contains("/../")
+    assert !flux.project.cache_dir("/cache", "my_pkg", "1.2.3", "https://../repo").replace("\\", "/").contains("/../")
+    assert !flux.project.cache_dir("/cache", "my_pkg", "1.2.3", "bad://admin:secret@host:bad").contains("secret")
+}
+
+test "lockfile versions cannot introduce cache subdirectories" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-hosted-name")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let empty_hash = "packages:\n  demo:\n    description: {sha256: ''}\n    version: '1.2.3'\n"
+        assert (try locked(temp.path(), temp.path(), "", empty_hash)).is_err()
+        for version in ["1.2.3-beta/other", "1.2.3+build\\child", "1.2.3-foo:bar"] {
+            std.sys.write_text(temp.join("pubspec.lock")?, "packages:\n  demo:\n    source: hosted\n    version: '$version'\n")?
+            let text = std.sys.Fs.read_text(temp.join("pubspec.lock")?)?
+            let result: Option<Vec<flux.Package>> = try locked(temp.path(), temp.path(), "", text)
+            assert result.is_none()
+        }
+    }
+}
+
+test "write graph preserves direct dev edges but excludes transitive dev edges" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-project")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let source = "name: app\nversion: 1.0.0\nenvironment: {sdk: '^3.0.0'}\ndev_dependencies: {helper: any}\n"
+        std.sys.write_text(temp.join("pubspec.yaml")?, source)?
+        let project = flux.Project { root: root.clone(), manifest: flux.project.parse(source, root)?, dart: "3.14.2", flutter: "3.50.2", cache: root.clone() }
+        let helper = flux.project.parse("name: helper\nversion: 1.0.0\nenvironment: {sdk: '>=3.1.0 <4.0.0'}\ndev_dependencies: {excluded: any}\n", root)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            flux.project.write(project, [flux.Package { dep: flux.Dependency { name: "helper" }, manifest: helper, dir: temp.join("helper")?, label: "direct dev" }])?
+        }
+        let graph = std.sys.Fs.read_text(temp.join(".dart_tool/package_graph.json")?)?
+        assert graph.contains("\"devDependencies\": [\n        \"helper\"\n      ]")
+        assert !graph.contains("excluded")
+        assert std.sys.Fs.read_text(temp.join(".dart_tool/version")?)? == "3.50.2\n"
+        let lock = std.sys.Fs.read_text(temp.join("pubspec.lock")?)?
+        assert lock.contains("dart: \">=3.1.0 <4.0.0\"")
+        let entries = flux.project.locked(root, root, "", lock)?
+        assert (entries.get(0)?).label == "direct dev"
+    }
+}
+
+test "SDK uses bundled Dart and finds a renamed cached SDK package" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-project-sdk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = temp.join("bin/cache")?
+        let dart = temp.join("bin/cache/dart-sdk")?
+        let package = temp.join("bin/cache/pkg/renamed")?
+        std.sys.Fs.make_dir_all(dart)?
+        std.sys.Fs.make_dir_all(package)?
+        std.sys.write_text(temp.join("version")?, "99.0.0\n")?
+        std.sys.write_text(std.path.join(dart, "version"), "3.14.2\n")?
+        std.sys.write_text(std.path.join(cache, "flutter.version.json"), "{\"frameworkVersion\":\"3.50.2\"}")?
+        std.sys.write_text(std.path.join(package, "pubspec.yaml"), "name: sdk_pkg\nversion: 1.0.0\nenvironment: {sdk: '^3.0.0'}\n")?
+        let sdk = flutter_sdk(temp.path())?
+        assert sdk.dart == "3.14.2"
+        assert sdk.flutter == "3.50.2"
+        assert flux.project.sdk_dir(temp.path(), "sdk_pkg").replace("\\", "/") == package.replace("\\", "/")
+        assert flux.project.sdk_dir(temp.path(), "") != ""
+        assert flux.project.detect_sdk("3.2.1")?.root == ""
+        assert flux.project.detect_sdk("3.02.1")?.dart == "3.2.1"
+    }
+}
+
+test "lockfile preserves missing hosted identity without following escaping git paths" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-project-lock")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let checkout = temp.join("git/unsafe-1234567890123456789012345678901234567890")?
+        std.sys.Fs.make_dir_all(checkout)?
+        std.sys.write_text(temp.join("pubspec.lock")?, "packages:\n  missing:\n    source: hosted\n    description: {name: missing, url: 'http://localhost:4000/', sha256: abcdef}\n    version: 2.3.4\n  unsafe:\n    source: git\n    description: {url: 'https://example.org/project', path: ../.., resolved-ref: '1234567890123456789012345678901234567890'}\n    version: 1.0.0\n")?
+        let locked = flux.project.locked(root, root, "", std.sys.Fs.read_text(temp.join("pubspec.lock")?)?)?
+        let missing = locked.get(0)?
+        assert missing.archive == "http://localhost:4000/api/archives/missing-2.3.4.tar.gz"
+        assert missing.sha256 == "abcdef"
+        assert !flux.project.file_stat(std.path.join(missing.dir, "pubspec.yaml")).is_some()
+        assert (locked.get(1)?).dir == ""
+    }
+}
+
+test "project load applies external overrides and the explicit Dart version" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-project-overrides")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let source = "name: app\nenvironment: {sdk: '^3.0.0'}\ndependencies: {base: any}\ndependency_overrides: {base: any, old: any}\n"
+        std.sys.write_text(temp.join("pubspec.yaml")?, source)?
+        std.sys.write_text(temp.join("pubspec_overrides.yaml")?, "dependency_overrides: {base: {path: './replacement'}}\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PUB_CACHE", temp.join("pub-cache")?)
+            let project = flux.project.load(temp.path(), "3.2.1", false)?
+            assert project.dart == "3.2.1"
+            assert project.sdk == ""
+            assert project.locked.is_empty()
+            assert project.manifest.overrides.len() == 1
+            let dep = project.manifest.overrides.get(0)?
+            assert dep.source == "path"
+            assert std.sys.Fs.resolve(dep.path)? == std.sys.Fs.resolve(temp.join("replacement")?)?
+            let cleared = flux.project.root_manifest(source, .Some("dependency_overrides: null\n"), temp.path())?
+            assert cleared.overrides.is_empty()
+        }
+    }
+}
+
+test "locked output generation preserves the exact existing lockfile" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-project-locked-output")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let source = "name: app\nenvironment: {sdk: '^3.0.0'}\n"
+        let lockfile = temp.join("pubspec.lock")?
+        let lock = "# written by another tool\npackages: {}\nsdks: {dart: '>=3.0.0 <4.0.0'}\n"
+        std.sys.write_text(temp.join("pubspec.yaml")?, source)?
+        std.sys.write_text(lockfile, lock)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", temp.path())
+            std.sys.Env.Test.set("PUB_CACHE", temp.join("pub-cache")?)
+            let project = flux.project.load(temp.path(), "3.2.1", false)?
+            flux.project.write_locked(project, [])?
+            assert std.sys.Fs.read_text(lockfile)? == lock
+            std.sys.write_text(lockfile, "packages: {}\n# concurrent edit\n")?
+            let stale: Option<()> = try flux.project.write_locked(project, [])
+            assert stale.is_none()
+            assert !flux.warm.restore(temp.path(), "3.2.1")?
+            assert std.sys.Fs.read_text(lockfile)? == "packages: {}\n# concurrent edit\n"
+        }
+        assert std.sys.Fs.read_text(temp.join(".dart_tool/package_graph.json")?)?.contains("\"name\": \"app\"")
+    }
+}

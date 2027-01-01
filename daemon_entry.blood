@@ -1,0 +1,12 @@
+namespace flux.flutter
+
+pub fn daemon() -> i32 needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError } {
+    flux.daemon.run(std.sys.Fs.resolve(".")?)?
+}
+
+pub fn stop_daemon(root: str) needs { std.sys.Fs, std.sys.Clock, flux.cancel.Console } fails { flux.Error } {
+    try { flux.daemon.stop(std.sys.Fs.resolve(root)?)? } catch {
+        _ => fail flux.Error { message: "cannot confirm Compiler Daemon shutdown; nothing cleaned" },
+    }
+}

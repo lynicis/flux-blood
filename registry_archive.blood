@@ -1,0 +1,196 @@
+namespace flux.registry
+
+priv fn temporary_dir(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(name)
+    let attempt = 0u64
+    loop {
+        let path = join(dir, ".tmp-$name-$pid-$nonce-$attempt")
+        let created = try { std.sys.Fs.create_dir_mode(path, 0o700)?; true } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            _ => ?,
+        }
+        if created { return path }
+        attempt += 1
+    }
+}
+
+priv fn remove_temp(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+priv fn file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st is .Some(value) && value.kind == .File
+}
+
+priv fn beneath(base: str, path: str) -> bool {
+    let rel = std.path.relative_in(std.path.host_flavor(), base, path)
+    rel != ".." && !rel.starts_with("../") && !rel.starts_with("..\\") && !std.path.OsPath.from_str(rel).is_absolute()
+}
+
+priv fn cache_lock(cache: str, dest: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Keep the inode: unlinking a lockfile while another process waits breaks exclusion.
+    let base = join(cache, "_temp/flux-locks")
+    std.sys.Fs.make_dir_all(base)?
+    let key = std.enc.hex_32(std.crypto.sha256(dest))
+    let fd = std.sys.Fs.open(join(base, key), .ReadWriteCreateNoFollow)?
+    try { std.sys.Fs.lock(fd, .Exclusive)? } catch {
+        err => { std.sys.Fs.close_quiet(move fd); fail err },
+    }
+    fd
+}
+
+priv struct InflateTar {
+    inflater: std.compress.gzip.Decoder
+    reader: tar.Reader
+    decoded: Vec<u8> = []
+    offset: u64 = 0
+    final_feed: bool = false
+}
+
+priv fn inflate(mut arc: InflateTar, bytes: [u8]) -> bool fails { std.compress.gzip.Error } {
+    let chunk = 64u64 * 1024
+    arc.decoded.clear()
+    while !arc.inflater.is_finished() {
+        if arc.offset < bytes.len {
+            let end = std.num.min(bytes.len, arc.offset + chunk)
+            let (used, _) = arc.inflater.push_bounded(bytes[arc.offset..end], chunk, mut arc.decoded)?
+            arc.offset += used
+        } else {
+            arc.inflater.finish_bounded(chunk, mut arc.decoded)?
+        }
+        if !arc.decoded.is_empty() { return true }
+    }
+    false
+}
+
+priv fn archive_step(mut arc: InflateTar, bytes: [u8]) -> tar.Step fails { tar.Error, std.compress.gzip.Error, flux.Error } {
+    loop {
+        let step = arc.reader.next()?
+        if !(step is .NeedMore) { return step }
+        if inflate(mut arc, bytes)? {
+            arc.reader.push(arc.decoded)
+        } else if !arc.final_feed {
+            arc.final_feed = true
+            arc.reader.finish()
+        } else { fail flux.Error { message: "incomplete tar archive" } }
+    }
+}
+
+priv fn archive_path(path: str) fails { flux.Error } {
+    if !std.os.windows() { return }
+    for part in std.text.split(path, "/") {
+        if part == "" || part == "." || part == ".." { continue }
+        let end = part.find(".") ?? part.len()
+        let stem = part[0..end].upper()
+        let prefix = stem.starts_with("COM") || stem.starts_with("LPT")
+        if part.ends_with(".") || part.ends_with(" ") || part.contains(":") ||
+            stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
+            (prefix && (stem.len() == 4 || stem.ends_with("¹") || stem.ends_with("²") || stem.ends_with("³"))) {
+            fail flux.Error { message: "invalid Windows archive path" }
+        }
+    }
+}
+
+priv fn write_entry(mut arc: InflateTar, bytes: [u8], dest: str, mode: u32)
+    needs { std.sys.Fs } fails { tar.Error, std.compress.gzip.Error, flux.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, (mode & 0o777) | 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    loop {
+        match archive_step(mut arc, bytes)? {
+            .Data { at, len } => std.sys.Fs.write_all(fd, arc.reader.buffer()[at..at + len])?,
+            .EntryEnd => return,
+            _ => fail flux.Error { message: "incomplete tar entry" },
+        }
+    }
+}
+
+priv fn extract_archive(stage: str, bytes: [u8]) needs { std.sys.Fs }
+    fails { tar.Error, std.compress.gzip.Error, flux.Error, std.sys.IoError } {
+    let arc = InflateTar {
+        inflater: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 2u64 * 1024 * 1024 * 1024 }),
+        reader: tar.Reader.with_options(tar.Options.extract()),
+    }
+    let links: Vec<(str, str)> = []
+    loop {
+        match archive_step(mut arc, bytes)? {
+            .Entry { header } => {
+                archive_path(header.path)?
+                let dest = join(stage, header.path)
+                std.sys.Fs.make_dir_all(parent(dest))?
+                match header.kind {
+                    .Regular => write_entry(mut arc, bytes, dest, header.mode)?,
+                    .Directory => std.sys.Fs.make_dir_all(dest)?,
+                    .Symlink => { archive_path(header.link)?; links.push((dest, header.link.clone())) },
+                    .Hardlink => {
+                        archive_path(header.link)?
+                        std.sys.Fs.link_os(std.path.OsPath.from_str(join(stage, header.link)), std.path.OsPath.from_str(dest))?
+                    },
+                }
+            }
+            .End => break,
+            .EntryEnd => (),
+            _ => fail flux.Error { message: "unexpected tar data" },
+        }
+    }
+    while inflate(mut arc, bytes)? {
+        for byte in arc.decoded {
+            if byte != 0u8 { fail flux.Error { message: "trailing data after tar archive" } }
+        }
+    }
+    if !links.is_empty() {
+        let root = std.sys.Fs.resolve(stage)?
+        for link in links {
+            let dir = std.sys.Fs.resolve(parent(link.0))?
+            if !beneath(root, dir) { fail flux.Error { message: "archive link escapes its staging directory" } }
+            std.sys.Fs.symlink(link.1, link.0)?
+        }
+        for link in links {
+            if !beneath(root, std.sys.Fs.resolve(link.0)?) { fail flux.Error { message: "archive link escapes its staging directory" } }
+        }
+    }
+}
+
+priv fn hosted_dir(pkg: flux.Package, cache: str) -> str fails { flux.Error } {
+    package_name(pkg.dep.name)?
+    if !flux.version.valid_hosted(pkg.manifest.version) { fail flux.Error { message: "invalid package version for `${pkg.dep.name}`" } }
+    let _ = http_address(host_base(pkg.dep.url), "archive for ${pkg.dep.name}")?
+    flux.project.cache_dir(cache, pkg.dep.name, pkg.manifest.version, pkg.dep.url)
+}
+
+priv fn store_archive(pkg: flux.Package, cache: str, bytes: [u8]) needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let dest = hosted_dir(pkg, cache)?
+    let subject = "${pkg.dep.name} ${pkg.manifest.version}"
+    let actual = std.enc.hex_32(std.crypto.sha256(bytes))
+    if pkg.sha256 != "" && pkg.sha256.lower() != actual {
+        let expected = if pkg.sha256.len() == 64 && hex_ref(pkg.sha256, 64, 64) { pkg.sha256.clone() } else { "invalid SHA-256" }
+        fail flux.Error { message: "checksum mismatch for $subject: expected $expected, got $actual" }
+    }
+    let stage = temporary_dir(parent(dest), pkg.dep.name)?
+    defer remove_temp(stage)
+    try { extract_archive(stage, bytes)? } catch {
+        flux.Error { message, .. } => fail flux.Error { message: "extracting archive for $subject: $message" },
+        std.sys.IoError { kind, .. } => fail flux.Error { message: "extracting archive for $subject: ${kind.message()}" },
+        _ => fail flux.Error { message: "extracting archive for $subject: invalid tar.gz data" },
+    }
+    if !file(join(stage, "pubspec.yaml")) { fail flux.Error { message: "archive for $subject does not contain a pubspec.yaml" } }
+    let lock = cache_lock(cache, dest)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if file(join(dest, "pubspec.yaml")) { return }
+    std.sys.Fs.remove_tree(dest)?
+    let hash_dir = join(join(cache, "hosted-hashes"), leaf(parent(dest)))
+    std.sys.Fs.make_dir_all(hash_dir)?
+    std.sys.Fs.rename(stage, dest)?
+    std.sys.Fs.write_atomic(join(hash_dir, "${leaf(dest)}.sha256"), actual)?
+}
+
+pub fn install(pkg: flux.Package, cache: str) needs { Transport, std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let dest = hosted_dir(pkg, cache)?
+    if file(join(dest, "pubspec.yaml")) { return }
+    let name = pkg.dep.name
+    let version = pkg.manifest.version
+    let archive = if pkg.archive != "" { pkg.archive.clone() } else { "${host_base(pkg.dep.url)}/api/archives/$name-$version.tar.gz" }
+    let response = request(archive, "", "archive for $name $version", false)?
+    store_archive(pkg, cache, response.body)?
+}

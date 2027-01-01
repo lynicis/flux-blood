@@ -1,0 +1,159 @@
+namespace flux.hooks
+
+test "build hook depfiles unescape spaces and reject malformed escapes and empty lists" {
+    let paths = dep_paths("out.dill: hook/build.dart imported\\ path.dart  imported\\ path.dart\r\n", "/src")?
+    assert paths.len() == 2 && paths.contains("/src/imported path.dart")
+    for invalid in ["out.dill", "out.dill: ", "out: a\\q", "out: tail\\"] {
+        let bad: Option<Set<str>> = try dep_paths(invalid, "/src")
+        assert bad.is_none()
+    }
+}
+
+test "hook inputs preserve typed defines and limit inherited environment" {
+    let spec = yaml.parse("hooks:\n  user_defines:\n    example:\n      values: [42, '42', true, null, {tag: hello}]\n")?
+    let values = user_defines(spec)?
+    let doc = std.json.Value.parse(values.get("example")?)?
+    assert doc.get("values")? == std.json.Value.parse(r#"[42,"42",true,null,{"tag":"hello"}]"#)?
+    assert allowed_env("Path") && allowed_env("CCACHE_DIR")
+    assert !allowed_env("FLUX_TEST_HOOK_SECRET") && !allowed_env("PATH_EXTRA")
+}
+
+test "build hook prerequisites cross non-hook packages but assets route only to direct dependents" {
+    provide { flux.cancel.Console } {
+        let edges = Map.new<str, Vec<str>>()
+        edges.insert("app", ["bridge"])
+        edges.insert("bridge", ["producer"])
+        edges.insert("producer", [])
+        let ordered = order(["app", "producer"], edges)?
+        assert ordered[0] == "producer" && ordered[1] == "app"
+        edges.insert("producer", ["app"])
+        let cycle: Option<Vec<str>> = try order(["app", "producer"], edges)
+        assert cycle.is_none()
+    }
+}
+
+test "build hook asset keys reject traversal even after decoding" {
+    assert valid_asset_name("nested/asset name")
+    for bad in ["", "/file", "../file", "a/./file", "a//file", "a/", "a\\file", "a\x00b", "%2e%2e/out"] {
+        let key: Option<str> = try flux.bundle.hook_data_key("pkg", bad)
+        assert key.is_none()
+    }
+}
+
+test "hook outputs separate routed data from loader assets and reject disabled linking" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let tmp = std.r#test.TempDir.with_prefix("flux-hook-assets")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/output.json"
+        let file = "${tmp.path()}/data.txt"
+        std.sys.write_text(file, "payload")?
+        let routed = "{\"type\":\"data_assets/data\",\"encoding\":{\"package\":\"pkg\",\"name\":\"a\",\"file\":${std.json.encode(file)}}}"
+        let code = r#"{"type":"code_assets/code","encoding":{"id":"package:pkg/lib","link_mode":{"type":"dynamic_loading_system","uri":"lib.so"}}}"#
+        let types: Vec<str> = [CODE.clone(), DATA.clone()]
+        let result = Assets {}
+        std.sys.write_text(path, "{\"timestamp\":\"now\",\"assets_for_build\":[$routed],\"assets\":[$code]}")?
+        let output = read_output(path, "pkg", types, mut result)?
+        assert output.assets_for_build.len() == 1 && result.data.is_empty()
+        let manifest = std.json.Value.parse(loader_manifest("linux_x64", result.code, "unused")?)?
+        let target = manifest.get("native-assets")?.get("linux_x64")?
+        assert target.get("package:pkg/lib")? == std.json.Value.parse(r#"["system","lib.so"]"#)?
+        for bad in ["\"assets_for_linking\":{\"pkg\":[]}", "\"assets\":[$routed,$routed]", "\"status\":\"failure\"", "\"assets\":null", "\"timestamp\":\"extra\""] {
+            std.sys.write_text(path, "{\"timestamp\":\"now\",$bad}")?
+            let empty = Assets {}
+            let rejected: Option<Output> = try read_output(path, "pkg", types, mut empty)
+            assert rejected.is_none()
+        }
+    }
+}
+
+test "otool names are collected across architectures before relinking" {
+    let names = install_names("/lib (architecture arm64):\n@rpath/a\n/lib (architecture x86_64):\n@rpath/b\n", "/lib")?
+    assert names.len() == 2 && names[1] == "@rpath/b"
+    let invalid: Option<Vec<str>> = try install_names("/other:\nname\n", "/lib")
+    assert invalid.is_none()
+}
+
+test "Dart probe compares the resolved entry, not the spelling or basename" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux hook probe")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let file = "$root/hook_probe.dart"
+        std.sys.Fs.make_dir_all("$root/subdir")?
+        std.sys.write_text(file, "void main() {}")?
+        std.sys.write_text("$root/subdir/hook_probe.dart", "void main() {}")?
+        check_probe(dep_paths("a.dill: subdir/../hook_probe.dart", root)?, file)?
+        let wrong = dep_paths("a.dill: subdir/hook_probe.dart", root)?
+        let rejected = try { check_probe(wrong, file)?; false } catch { flux.Error { .. } => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "channel gates data assets and project flags override global settings and environment" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-hook-flags")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let sdk = flux.probe.Sdk { root: home.clone(), dart: "", runtime: "", snapshot: "", patched: "", tester: "", icu: "", defines: [] }
+        std.sys.Fs.make_dir_all("$home/bin/cache")?
+        let file = "$home/bin/cache/flutter.version.json"
+        std.sys.write_text("$home/.flutter_settings", r#"{"enable-native-assets":false}"#)?
+        let pairs = [("HOME", home.clone()), ("APPDATA", home.clone()), ("FLUTTER_NATIVE_ASSETS", "true"), ("FLUTTER_DART_DATA_ASSETS", "true")]
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs)?) } {
+            let spec = yaml.parse("flutter: {config: {enable-native-assets: true}}")?
+            std.sys.write_text(file, r#"{"channel":"stable"}"#)?
+            let stable = asset_types(sdk, spec)?
+            assert stable.len() == 1 && stable[0] == CODE
+            let disabled: Option<Vec<str>> = try asset_types(sdk, yaml.parse("flutter: {}")?)
+            assert disabled.is_none()
+            std.sys.write_text(file, r#"{"channel":"master"}"#)?
+            let experimental = asset_types(sdk, yaml.parse("flutter: {}")?)?
+            assert experimental.len() == 1 && experimental[0] == DATA
+        }
+    }
+}
+
+test "a metadata rewrite after admission prevents hook launch" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-hook-metadata")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let tool = "$root/.dart_tool"
+        std.sys.Fs.make_dir_all(tool)?
+        std.sys.write_text("$tool/package_config.json", r#"{"configVersion":2}"#)?
+        std.sys.write_text("$tool/package_graph.json", r#"{"configVersion":1}"#)?
+        let before = metadata(root)?
+        std.sys.write_text("$tool/package_config.json", r#"{"configVersion":3}"#)?
+        let rejected = try { check_metadata(root, before)?; false } catch { flux.Error { code, message } => code == 1 && message.contains("package metadata changed") }
+        assert rejected
+    }
+}
+
+test "empty native manifests are independently reusable, repairable and pinned across refresh" {
+    provide { std.sys.Host, flux.cancel.Console } {
+        let temp = std.r#test.TempDir.with_prefix("flux-native")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let sdk = flux.probe.Sdk { root: "$root/sdk", dart: "", runtime: "", snapshot: "", patched: "", tester: "", icu: "", defines: [] }
+        let closure = Map.new<str, str>()
+        std.sys.Fs.make_dir_all("${sdk.root}/bin/cache/dart-sdk")?
+        for file in sdk_versions(sdk) { std.sys.write_text(file, "version")? }
+        let stage = "$root/assets"
+        std.sys.Fs.make_dir_all(stage)?
+        let first = prepare(root, sdk, closure, root, stage, false, false)?
+        defer release(move first)
+        let prior = flux.bundle.current_path(first.cache) ?? fail error("no native generation")
+        assert first.native == "miss" && first.hooks == "not_required"
+        assert std.sys.Fs.read_text("$stage/NativeAssetsManifest.json")? == r#"{"format-version":[1,0,0],"native-assets":{}}"#
+        let cached = prepare(root, sdk, closure, root, stage, false, false)?
+        defer release(move cached)
+        assert cached.native == "hit"
+        std.sys.write_text("$prior/NativeAssetsManifest.json", "{}")?
+        let repaired = prepare(root, sdk, closure, root, stage, false, false)?
+        defer release(move repaired)
+        assert repaired.native == "miss" && std.sys.Fs.exists(prior)?
+        let refreshed = prepare(root, sdk, closure, root, stage, true, false)?
+        defer release(move refreshed)
+        assert refreshed.native == "refresh" && std.sys.Fs.exists(prior)?
+    }
+}

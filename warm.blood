@@ -1,0 +1,162 @@
+namespace flux.warm
+
+@derive(std.Json)
+struct WarmEntry {
+    key: str
+    packages: Vec<flux.project.ConfigEntry>
+    volatile: Vec<Volatile>
+    package_graph: str
+}
+
+@derive(std.Eq, std.Json)
+struct Volatile { path: str, len: u64, mtime_ns: u64 }
+
+struct Snapshot { pubspec: str, lock: str, overrides: Option<str> }
+
+fn warm_dir() -> str needs { std.sys.Env } {
+    let cache = flux.project.metadata_cache()
+    if cache == "" { "" } else { std.path.join(cache, "warm") }
+}
+
+fn cache_file(dir: str, project: str) -> str {
+    let hash = std.enc.hex_32(std.crypto.sha256(project))
+    std.path.join(dir, "$hash.json")
+}
+
+fn read_snapshot(root: str) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Snapshot {
+        pubspec: std.sys.Fs.read_text(std.path.join(root, "pubspec.yaml"))?,
+        lock: std.sys.Fs.read_text(std.path.join(root, "pubspec.lock"))?,
+        overrides: flux.project.read_optional(std.path.join(root, "pubspec_overrides.yaml"))?,
+    }
+}
+
+fn cache_key(root: str, cache: str, sdk: flux.project.Sdk, inputs: Snapshot, entry: WarmEntry) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash_part(mut hash, "flux-warm-2")
+    hash_part(mut hash, root)
+    hash_part(mut hash, "0.3.0")
+    hash_part(mut hash, cache)
+    hash_part(mut hash, sdk.dart)
+    hash_part(mut hash, sdk.root)
+    hash_part(mut hash, sdk.flutter)
+    hash_part(mut hash, inputs.pubspec)
+    hash_part(mut hash, inputs.lock)
+    if inputs.overrides is .Some(overrides) {
+        let header = std.bytes.Bytes.new()
+        header.push_byte(1u8)
+        header.push_u64_le(overrides.len())
+        hash.update(header.view_of())
+        hash.update(overrides)
+    }
+    hash.update("[")
+    hash.update(std.json.encode(entry.packages))
+    hash.update(",")
+    hash.update(std.json.encode(entry.volatile))
+    hash.update("]")
+    hash.update(entry.package_graph)
+    std.enc.hex_32(hash.finish())
+}
+
+fn hash_part(mut hash: std.crypto.Sha256, part: str) {
+    hash.update(part)
+    hash.update([0u8])
+}
+
+fn stat_volatile(path: str) -> Option<Volatile> needs { std.sys.Fs } {
+    let .Some(st) = flux.project.file_stat(path) else { return .None }
+    if st.modified.ns < 0 { return .None }
+    .Some(Volatile { path: path.clone(), len: st.len, mtime_ns: st.modified.ns.to_u64() })
+}
+
+fn package_exists(entry: flux.project.ConfigEntry) -> bool needs { std.sys.Fs } {
+    if entry.rootUri == "../" { return true }
+    if !entry.rootUri.starts_with("file://") { return false }
+    let .Some(uri) = uri_path(entry.rootUri) else { return false }
+    flux.project.file_stat(std.path.join(uri, "pubspec.yaml")).is_some()
+}
+
+fn uri_path(uri: str) -> Option<str> {
+    let raw: [u8] = uri
+    let local = uri.starts_with("file:///")
+    let windows = std.os.windows()
+    if !local && !windows { return .None }
+    let start: u64 = if local && windows { 8 } else { 7 }
+    let path: Option<Vec<u8>> = try std.enc.percent_decode_bytes(raw[start..])
+    let .Some(decoded) = path else { return .None }
+    let text: Option<str> = try std.text.from_utf8(decoded)
+    let .Some(value) = text else { return .None }
+    .Some(if local { value } else { "//$value" })
+}
+
+pub fn restore(root: str, dart_version: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { flux.Error, std.sys.IoError } {
+    let dir = warm_dir()
+    if dir == "" { return false }
+    let sdk = flux.project.detect_sdk(dart_version)?
+    let cache = flux.project.cache_root()?
+    restore_in(dir, root, cache, sdk)?
+}
+
+fn restore_in(dir: str, root: str, cache: str, sdk: flux.project.Sdk) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let raw: Option<str> = try std.sys.Fs.read_text(cache_file(dir, root))
+    let .Some(text) = raw else { return false }
+    let parsed: Option<WarmEntry> = try std.json.decode<WarmEntry>(text)
+    let .Some(entry) = parsed else { return false }
+    let current: Option<Snapshot> = try read_snapshot(root)
+    let .Some(inputs) = current else { return false }
+    if entry.key != cache_key(root, cache, sdk, inputs, entry) { return false }
+    for volatile in entry.volatile {
+        let .Some(current) = stat_volatile(volatile.path) else { return false }
+        if current != volatile { return false }
+    }
+    for pkg in entry.packages {
+        if !package_exists(pkg) { return false }
+    }
+    flux.project.write_outputs(root, sdk.flutter, entry.packages, entry.package_graph)?
+    true
+}
+
+fn same_dependencies(a: Vec<flux.Dependency>, b: Vec<flux.Dependency>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.name != y.name || x.constraint != y.constraint || x.source != y.source || x.url != y.url || x.path != y.path || x.git_ref != y.git_ref || x.dev != y.dev { return false }
+    }
+    true
+}
+
+fn same_manifest(a: flux.Manifest, b: flux.Manifest) -> bool {
+    a.name == b.name && a.version == b.version && a.sdk == b.sdk && a.flutter == b.flutter && same_dependencies(a.deps, b.deps) && same_dependencies(a.overrides, b.overrides)
+}
+
+pub fn record(project: flux.Project, packages: Vec<flux.Package>, outputs: flux.project.Outputs, lock: str)
+    needs { std.sys.Fs, std.sys.Env } {
+    let dir = warm_dir()
+    if dir != "" { record_in(dir, project, packages, outputs, lock) ?? () }
+}
+
+fn record_in(dir: str, project: flux.Project, packages: Vec<flux.Package>, outputs: flux.project.Outputs, lock: str)
+    needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let manifest = flux.project.root_manifest(outputs.pubspec, outputs.overrides, project.root)?
+    if !same_manifest(manifest, project.manifest) { return }
+    let volatile: Vec<Volatile> = []
+    for pkg in packages {
+        if pkg.dep.source == "hosted" { continue }
+        let path = std.path.join(pkg.dir, "pubspec.yaml")
+        let .Some(before) = stat_volatile(path) else { return }
+        let current = flux.project.parse(std.sys.Fs.read_text(path)?, pkg.dir)?
+        let .Some(after) = stat_volatile(path) else { return }
+        if !same_manifest(current, pkg.manifest) || before != after { return }
+        volatile.push(move after)
+    }
+    let inputs = read_snapshot(project.root)?
+    if inputs.pubspec != outputs.pubspec || inputs.lock != lock || inputs.overrides != outputs.overrides { return }
+    let entry = WarmEntry { key: "", packages: outputs.config.clone(), volatile: volatile, package_graph: outputs.graph.clone() }
+    let sdk = flux.project.Sdk { dart: project.dart.clone(), root: project.sdk.clone(), flutter: project.flutter.clone() }
+    entry.key = cache_key(project.root, project.cache, sdk, inputs, entry)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(cache_file(dir, project.root), std.json.encode(entry))?
+}

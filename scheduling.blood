@@ -1,0 +1,152 @@
+namespace flux.scheduling
+
+struct Job { suite: str, relative: str, duration: u64 }
+struct Outcome { results: flux.worker.Results, error: bool, elapsed: u64 }
+struct Totals { passed: u64 = 0, failed: u64 = 0, skipped: u64 = 0, errors: u64 = 0 }
+struct Progress { total: u64, completed: u64, active: u64 = 0, redraw: bool }
+
+fn show(p: Progress) needs { std.sys.Stdio } {
+    if p.redraw && p.active != 0 {
+        std.sys.Stdio.write_out("\r${p.completed} of ${p.total} suites complete (${p.active} running)") ?? ()
+    }
+}
+
+fn history(state: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$state/durations.json") ?? return Map.new()
+    std.json.decode<Map<str, u64>>(text) ?? Map.new()
+}
+
+fn ordered(root: str, suites: Vec<str>, previous: Map<str, u64>) -> Vec<Job> {
+    let jobs = Vec.with_capacity<Job>(suites.len())
+    for suite in suites {
+        let relative = flux.evidence.relative(root, suite)
+        let duration = previous.get(relative) ?? 0
+        jobs.push(Job { suite: suite.clone(), relative, duration })
+    }
+    jobs.sort_by { a, b => if a.duration == b.duration { a.relative.cmp(b.relative) } else { b.duration.cmp(a.duration) } }
+    jobs
+}
+
+fn save(root: str, state: str, move completed: Map<str, u64>)
+    needs { std.sys.Fs, std.sys.Clock, flux.cancel.Console } fails { std.sys.IoError, flux.Error } {
+    let fd = std.sys.Fs.open("$state/durations.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Clock.now() + 2000000000
+    loop {
+        flux.cancel.check()?
+        try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; break } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.sys.Clock.now() >= end { fail std.sys.IoError { kind: .TimedOut, path: "$state/durations.lock" } }
+                std.sys.Clock.sleep(std.time.millis(10))
+            },
+            _ => ?,
+        }
+    }
+    let earlier = history(state)
+    for path in earlier.keys_view() {
+        if path.is_empty() || completed.contains(path) || std.path.OsPath.from_str(path).is_absolute() { continue }
+        let parts = path.replace("\\", "/").split("/")
+        if parts.contains("..") || parts.contains(".") { continue }
+        let file = std.path.OsPath.from_str(std.path.join(root, path))
+        let stat = std.sys.Fs.stat_follow_os(file) ?? continue
+        if stat.kind == .File { completed.insert(path.clone(), earlier.get(path) ?? continue) }
+    }
+    std.sys.Fs.write_atomic("$state/durations.json", std.json.encode(completed))?
+}
+
+fn seconds(ns: u64) -> str {
+    let ticks = (ns + 5000000) / 10000000
+    "${ticks/100}.${ticks/10%10}${ticks%10}s"
+}
+
+fn execute(job: Job, spec: flux.worker.Spec, env: Vec<str>, progress: std.sync.Mutex<Progress>) -> Outcome
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, flux.cancel.Console } {
+    progress.with { mut p => p.active += 1; show(p) }
+    let config = spec.clone()
+    config.suite = job.suite.clone()
+    let start = std.sys.Clock.now()
+    let results = flux.worker.Results {}
+    let error = try {
+        flux.worker.launch(config, env.clone(), mut results)?
+        ""
+    } catch {
+        flux.Error { message, .. } => message,
+        std.sys.IoError { path, .. } => "worker I/O failed: $path",
+        std.Malformed { at } => "malformed worker response at byte $at",
+    }
+    let elapsed = std.sys.Clock.now() - start
+    progress.with { mut p =>
+        p.active -= 1
+        p.completed += 1
+        if p.redraw { std.sys.Stdio.write_out("\r\x1b[2K") ?? () }
+        if flux.cancel.interrupted() { return }
+        if !error.is_empty() {
+            std.sys.Stdio.eprintln("error: running ${job.relative} directly: flutter_tester protocol: $error; to use Flutter, start a new `flux test --flutter` invocation")
+        }
+        let extra = if error.is_empty() { "" } else { ", suite error" }
+        std.sys.Stdio.write_out("${job.relative}: ${results.passed} passed, ${results.failed} failed, ${results.skipped} skipped$extra (${seconds(elapsed)})\n") ?? ()
+        show(p)
+    }
+    Outcome { results, error: !error.is_empty(), elapsed }
+}
+
+fn finish(t: Totals, count: u64, started: u64, filtered: bool) -> i32 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let empty = t.passed + t.failed + t.skipped == 0
+    if empty && t.errors == 0 {
+        std.sys.Stdio.write_out(if filtered { "No tests match the requested name filters.\n" } else { "No tests were found.\n" })?
+    }
+    let plural = if t.errors == 1 { "" } else { "s" }
+    let time = seconds(std.sys.Clock.now() - started)
+    std.sys.Stdio.write_out("${t.passed} passed, ${t.failed} failed, ${t.skipped} skipped; ${t.errors} suite error$plural, $count/$count suites ($time)\n")?
+    if t.errors != 0 || t.failed != 0 { 1 } else if empty { 79 } else { 0 }
+}
+
+pub fn summary(errors: u64, started: u64) -> i32 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    finish(Totals { errors }, errors, started, false)?
+}
+
+pub fn run(mut log: flux.evidence.Log, spec: flux.worker.Spec, suites: Vec<str>, defines: Vec<str>, workers: u64, started: u64) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let start = std.sys.Clock.now()
+    let state = "${spec.root}/.dart_tool/flux_test"
+    let jobs = ordered(spec.root, suites, history(state))
+    let env = flux.worker.environment()?
+    let cpus = std.tasks.Tasks.width()
+    let limit = if workers > 0 { workers } else if cpus > 16 { 16u64 } else if cpus == 0 { 1u64 } else { cpus }
+    let total = Totals { errors: log.report.uncompiled.len() }
+    let count = jobs.len() + total.errors
+    let redraw = !spec.expanded && std.sys.Stdio.is_tty(1) && std.sys.Env.var_bytes("CI").is_none()
+    let progress = std.sync.Mutex.new(Progress { total: count, completed: total.errors, redraw })
+    let outcomes = std.tasks.for_n_bounded(jobs.len(), limit) { i => execute(jobs[i], spec, env, progress) }
+    let _ = std.sync.Mutex.into_inner(move progress)
+    let completed = Map.new<str, u64>()
+    for i in 0..jobs.len() {
+        let item = outcomes[i]
+        let path = jobs[i].relative
+        log.record(path, item.results, defines)
+        total.passed += item.results.passed
+        total.failed += item.results.failed
+        total.skipped += item.results.skipped
+        if item.error { total.errors += 1 }
+        else if item.results.failed == 0 && item.results.passed + item.results.skipped > 0 { completed.insert(path.clone(), item.elapsed / 1000000) }
+    }
+    flux.cancel.check()?
+    if !completed.is_empty() {
+        try { save(spec.root, state, move completed)? } catch {
+            std.sys.IoError { path, .. } => { if log.verbose { std.sys.Stdio.eprintln("flux: could not record Flutter test durations: $path") } },
+            _ => ?,
+        }
+    }
+    log.phase("workers", start)
+    finish(total, count, started, !spec.filters.is_empty())?
+}
+
+test "run longest suites first with a deterministic tie break" {
+    let earlier = Map.new<str, u64>()
+    earlier.insert("c.dart", 40)
+    let jobs = ordered("/app", ["/app/b.dart", "/app/c.dart", "/app/a.dart"], earlier)
+    assert jobs[0].relative == "c.dart"
+    assert jobs[1].relative == "a.dart"
+    assert jobs[2].relative == "b.dart"
+}

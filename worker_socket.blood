@@ -1,0 +1,135 @@
+namespace flux.worker
+
+fn protocol(message: str) -> flux.Error { flux.Error { message: message.clone() } }
+
+fn handshake(headers: str, token: str) -> str fails { flux.Error } {
+    let lines = headers.split("\r\n")
+    if lines[0] != "GET /$token HTTP/1.1" { fail protocol("unexpected WebSocket request") }
+    let upgrade = false
+    let connection = false
+    let version = false
+    let accept = ""
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        let colon = line.find(":") ?? fail protocol("malformed WebSocket header")
+        let value = line[colon + 1..line.len()].trim()
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        match name {
+            "upgrade" => { for word in value.split(",") { if std.text.ascii_lower_str(word.trim()) == "websocket" { upgrade = true } } },
+            "connection" => { for word in value.split(",") { if std.text.ascii_lower_str(word.trim()) == "upgrade" { connection = true } } },
+            "sec-websocket-version" => { version = value == "13" },
+            "sec-websocket-key" => {
+                let decoded = std.enc.base64_decode_vec(value, .Standard) ?? fail protocol("invalid WebSocket key")
+                if !accept.is_empty() || decoded.len() != 16 { fail protocol("invalid WebSocket key") }
+                let digest = std.crypto.sha1("${value}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                accept = std.enc.base64_str(digest, .Standard)
+            },
+            _ => (),
+        }
+    }
+    if !upgrade || !connection || !version || accept.is_empty() { fail protocol("invalid WebSocket upgrade") }
+    accept
+}
+
+fn check_deadline(until: u64) needs { std.sys.Clock, flux.cancel.Console } fails { flux.Error } {
+    flux.cancel.check()?
+    if until != 0 && std.sys.Clock.now() >= until { fail protocol("flutter_tester timed out") }
+}
+
+fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, size: u64, until: u64)
+    needs { std.sys.Net, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let end = buf.len() + size
+    while buf.len() < end {
+        check_deadline(until)?
+        let remaining = end - buf.len()
+        try {
+            if std.sys.Net.recv_upto(fd, mut buf, remaining)? == 0 { fail protocol("flutter_tester closed unexpectedly") }
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.sys.Clock.sleep(std.time.millis(1)),
+            _ => ?,
+        }
+    }
+}
+
+fn upgrade(fd: std.os.Fd, token: str, until: u64)
+    needs { std.sys.Net, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    while buf.len() < 16384 {
+        read_exact(fd, mut buf, 1, until)?
+        let n = buf.len()
+        if n >= 4 && buf.byte(n-1) == 10 && buf.byte(n-2) == 13 && buf.byte(n-3) == 10 && buf.byte(n-4) == 13 {
+            let accept = handshake(buf.to_str()?, token)?
+            std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+            return
+        }
+    }
+    fail protocol("incomplete WebSocket headers")
+}
+
+fn send(fd: std.os.Fd, payload: [u8], opcode: u8 = 1)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let header = std.bytes.Bytes.with_capacity(10)
+    header.push_byte(128 | opcode)
+    if payload.len <= 125 { header.push_byte(payload.len.to_u8()) }
+    else if payload.len <= 65535 { header.push_byte(126); header.push_u16_be(payload.len.to_u16()) }
+    else { header.push_byte(127); header.push_u64_be(payload.len) }
+    std.sys.Net.send(fd, header.view_of())?
+    if payload.len != 0 { std.sys.Net.send(fd, payload)? }
+}
+
+fn unmask(fd: std.os.Fd, mut data: std.bytes.Bytes, size: u64, until: u64)
+    needs { std.sys.Net, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let key = std.bytes.Bytes.with_capacity(4)
+    read_exact(fd, mut key, 4, until)?
+    let start = data.len()
+    read_exact(fd, mut data, size, until)?
+    let bytes = data.slice_mut(start, start + size)
+    for i in 0..size { bytes[i] = bytes[i] ^ key.byte(i % 4) }
+}
+
+// One RemoteListener envelope may span frames with interleaved control messages.
+fn receive(fd: std.os.Fd, until: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let payload = std.bytes.Bytes.new()
+    let header = std.bytes.Bytes.with_capacity(10)
+    let fragmented = false
+    loop {
+        header.clear()
+        read_exact(fd, mut header, 2, until)?
+        let a = header.byte(0)
+        let b = header.byte(1)
+        if (a & 112) != 0 || (b & 128) == 0 { fail protocol("invalid WebSocket frame flags") }
+        let fin = (a & 128) != 0
+        let opcode = a & 15
+        let size = (b & 127).to_u64()
+        if opcode >= 8 {
+            if !fin || size > 125 { fail protocol("invalid WebSocket control frame") }
+            let ctrl = std.bytes.Bytes.with_capacity(size)
+            unmask(fd, mut ctrl, size, until)?
+            match opcode {
+                8 => {
+                    send(fd, ctrl.view_of(), 8)?
+                    if size > 0 && (size < 2 || ctrl.byte(0) != 3 || ctrl.byte(1) != 232) { fail protocol("abnormal WebSocket close") }
+                    return .None
+                },
+                9 => send(fd, ctrl.view_of(), 10)?,
+                10 => (),
+                _ => fail protocol("unknown WebSocket control opcode $opcode"),
+            }
+            continue
+        }
+        if opcode != (if fragmented { 0u8 } else { 1u8 }) { fail protocol("unexpected WebSocket opcode $opcode") }
+        if size >= 126 {
+            let count = if size == 126 { 2u64 } else { 8u64 }
+            read_exact(fd, mut header, count, until)?
+            size = 0
+            for i in 2..header.len() { size = (size << 8) | header.byte(i).to_u64() }
+            if size < 126 || (count == 8 && size <= 65535) { fail protocol("noncanonical WebSocket size") }
+        }
+        if size > 8388608 - payload.len() { fail protocol("WebSocket message exceeds 8 MiB") }
+        unmask(fd, mut payload, size, until)?
+        if fin { return .Some(payload.to_str()?) }
+        fragmented = true
+    }
+}

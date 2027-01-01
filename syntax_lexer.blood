@@ -1,0 +1,124 @@
+namespace flux.syntax
+
+@derive(Eq, Copy)
+enum Kind { Word, Number, Quoted, Symbol, End }
+struct Token { kind: Kind, text: str, line: u64 }
+
+pub fn diagnostic(path: str, line: u64, message: str) -> flux.Error {
+    flux.Error { message: "$path:$line: $message" }
+}
+
+fn version_comment(comment: str) -> bool {
+    let text = comment.trim()
+    if !text.starts_with("@dart") { return false }
+    let rest = text[5..text.len()].trim()
+    if !rest.starts_with("=") { return false }
+    let parts = rest[1..rest.len()].trim().split(".")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return false } }
+    }
+    true
+}
+
+fn newline(src: str, mut pos: u64) {
+    if src.byte(pos) == 13 && pos + 1 < src.len() && src.byte(pos + 1) == 10 { pos += 1 }
+    pos += 1
+}
+
+fn comment(path: str, src: str, mut pos: u64, mut line: u64) fails { flux.Error } {
+    let start = line
+    let depth = 1u64
+    pos += 2
+    while pos < src.len() {
+        let b = src.byte(pos)
+        if b == 13 || b == 10 { newline(src, mut pos); line += 1; continue }
+        let next = if pos + 1 < src.len() { src.byte(pos + 1) } else { 0u8 }
+        if b == '/' && next == '*' { depth += 1; pos += 2 }
+        else if b == '*' && next == '/' {
+            depth -= 1
+            pos += 2
+            if depth == 0 { return }
+        } else { pos += 1 }
+    }
+    fail diagnostic(path, start, "unterminated block comment")
+}
+
+fn quoted(path: str, line: u64, src: str, mut pos: u64) -> str fails { flux.Error } {
+    let raw = src.byte(pos) == 'r'
+    if raw { pos += 1 }
+    let quote = src.byte(pos)
+    pos += 1
+    if pos + 1 < src.len() && src.byte(pos) == quote && src.byte(pos+1) == quote {
+        fail diagnostic(path, line, "multiline strings are unsupported")
+    }
+    let value = ""
+    let start = pos
+    while pos < src.len() {
+        let b = src.byte(pos)
+        pos += 1
+        if b == quote { value.push(src[start..pos-1]); return value }
+        if b == 10 || b == 13 { fail diagnostic(path, line, "multiline strings are unsupported") }
+        if raw { continue }
+        if b == 36 { fail diagnostic(path, line, "string interpolation is unsupported") }
+        if b == 92 {
+            if pos == src.len() { break }
+            value.push(src[start..pos-1])
+            let escaped = src.byte(pos)
+            if escaped == 10 || escaped == 13 { fail diagnostic(path, line, "multiline strings are unsupported") }
+            if escaped != 92 && escaped != 39 && escaped != 34 && escaped != 36 { fail diagnostic(path, line, "unsupported string escape") }
+            start = pos
+            pos += 1
+        }
+    }
+    fail diagnostic(path, line, "unterminated string")
+}
+
+fn identifier(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b == 36 }
+
+fn lex(path: str, src: str) -> Vec<Token> fails { flux.Error } {
+    let tokens = Vec.new<Token>()
+    let line = 1u64
+    let pos = if src.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    while pos < src.len() {
+        let b = src.byte(pos)
+        let next = if pos + 1 < src.len() { src.byte(pos + 1) } else { 0u8 }
+        if b == 13 || b == 10 { newline(src, mut pos); line += 1; continue }
+        if b == 32 || b == 9 { pos += 1; continue }
+        let start = pos
+        if b == '/' && next == '/' {
+            pos += 2
+            while pos < src.len() && src.byte(pos) != 13 && src.byte(pos) != 10 { pos += 1 }
+            if tokens.is_empty() && version_comment(src[start+2..pos]) {
+                fail diagnostic(path, line, "Dart language-version overrides are unsupported")
+            }
+            continue
+        }
+        if b == '/' && next == '*' { comment(path, src, mut pos, mut line)?; continue }
+        if b == 39 || b == 34 || (b == 'r' && (next == 39 || next == 34)) {
+            let text = quoted(path, line, src, mut pos)?
+            tokens.push(Token { line, kind: .Quoted, text })
+            continue
+        }
+        let kind: Kind = .Symbol
+        pos += 1
+        if identifier(b) {
+            kind = .Word
+            while pos < src.len() && (identifier(src.byte(pos)) || std.text.is_ascii_digit(src.byte(pos))) { pos += 1 }
+        } else if std.text.is_ascii_digit(b) {
+            kind = .Number
+            while pos < src.len() && std.text.is_ascii_digit(src.byte(pos)) { pos += 1 }
+        } else if (b == '+' || b == '-') && next == b {
+            fail diagnostic(path, line, "unsupported operator `${src[start..pos+1]}`")
+        } else if (b == '=' && (next == '=' || next == '>')) || (b == '!' && next == '=') { pos += 1 }
+        else {
+            while pos < src.len() && !src.is_char_boundary(pos) { pos += 1 }
+            let symbol = src[start..pos]
+            if !"(){};,.=+-*!%".contains(symbol) { fail diagnostic(path, line, "unsupported character '$symbol'") }
+        }
+        tokens.push(Token { line, kind, text: src[start..pos].clone() })
+    }
+    tokens.push(Token { line, kind: .End, text: "" })
+    tokens
+}

@@ -1,0 +1,30 @@
+namespace flux.kernel
+
+test "a valid generation name cannot escape its key directory" {
+    assert generation_name("gen-88A9b7")
+    assert !generation_name("gen-../bad")
+    assert !generation_name("gen-12345/")
+    assert !generation_name("gen-")
+}
+
+test "a truncated manifest is not a usable incremental base" {
+    let doc = Manifest { key: "key", kernel: "sha", dependencies: Map.new() }
+    doc.dependencies.insert("package:x/source.dart", Dependency { path: "/x/source.dart", sha256: "digest" })
+    let text = std.json.encode(doc)
+    let digest = sha(text)
+    assert decode_manifest(text, digest, "key")?.dependencies.len() == 1
+    doc.dependencies.clear()
+    let missing: Option<Manifest> = try decode_manifest(std.json.encode(doc), digest, "key")
+    assert missing.is_none()
+    let wrong: Option<Manifest> = try decode_manifest(text, digest, "other")
+    assert wrong.is_none()
+}
+
+test "compiler dependency paths resolve relative to their library, not the current directory" {
+    let libs = Map.new<str, str>()
+    libs.insert("demo", "/sdk/demo/lib")
+    assert resolve(libs, "package:demo/src/a%20b.dart")? == "/sdk/demo/lib/src/a b.dart"
+    assert resolve(libs, "file:///tmp/a.dart")? == "/tmp/a.dart"
+    let unavailable: Option<str> = try resolve(libs, "package:missing/test.dart")
+    assert unavailable.is_none()
+}

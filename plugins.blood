@@ -1,0 +1,195 @@
+namespace flux.plugins
+
+struct Declaration { name: str, doc: yaml.Doc, plugin: yaml.NodeId, root: yaml.NodeId }
+struct Platform { name: str, os: str, interface: str, target: str, inline: bool }
+
+fn reject(message: str) -> flux.Error { flux.Error { code: 7, message: message.clone() } }
+
+fn field(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let .Some(id) = doc.get(node, key) else { return .None }
+    doc.resolve(id)
+}
+
+fn string(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    if doc.is_null(node) || doc.as_bool(node).is_some() || doc.as_i64(node).is_some() || doc.as_f64(node).is_some() { return .None }
+    doc.as_str(node)
+}
+
+fn package_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != '_' && !std.text.is_ascii_lower(c) && !(i != 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    !text.is_empty()
+}
+
+fn identifier(text: str) -> bool {
+    let initial = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' && !initial { initial = true; continue }
+        if c != '_' && c != '$' && !std.text.is_ascii_alpha(c) && !(!initial && std.text.is_ascii_digit(c)) { return false }
+        initial = false
+    }
+    !initial
+}
+
+fn dart_file(text: str) -> bool {
+    if !text.ends_with(".dart") || text.contains("..") { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '_' || std.text.is_ascii_alnum(c) { continue }
+        if i == 0 || (c != '.' && c != '-' && c != '/') { return false }
+    }
+    true
+}
+
+fn optional(doc: yaml.Doc, config: yaml.NodeId, key: str, nullable: bool) -> str fails { flux.Error } {
+    let .Some(node) = field(doc, config, key) else { return "" }
+    if nullable && doc.is_null(node) { return "" }
+    let text = string(doc, node) ?? ""
+    let valid = match key {
+        "implements" | "default_package" => package_name(text),
+        "fileName" | "dartFileName" => dart_file(text),
+        _ => identifier(text),
+    }
+    if !valid { fail reject("invalid $key: expected a valid string") }
+    text
+}
+
+fn flag(doc: yaml.Doc, config: yaml.NodeId, key: str) -> bool fails { flux.Error } {
+    let .Some(node) = field(doc, config, key) else { return false }
+    if doc.is_null(node) { return false }
+    doc.as_bool(node) ?? fail reject("invalid $key: expected a boolean")
+}
+
+fn check_constraint(doc: yaml.Doc, root: yaml.NodeId) fails { flux.Error } {
+    let .Some(env) = field(doc, root, "environment") else { return }
+    if doc.is_null(env) { return }
+    if doc.kind(env) != .Map { fail reject("expected a plugin environment mapping") }
+    let .Some(node) = field(doc, env, "flutter") else { return }
+    if doc.is_null(node) { return }
+    let raw = string(doc, node) ?? fail reject("expected a Flutter version constraint string")
+    let text = raw.trim()
+    if text == "any" { return }
+    if text.starts_with("^") {
+        if flux.version.valid(text[1..text.len()]) { return }
+    } else if !text.is_empty() && !text.contains("|") && !text.contains("^") && !std.text.eq_ignore_ascii_case(text, "any") {
+        let _ = flux.version.matches(text, "0.0.0")?
+        return
+    }
+    fail reject("invalid Flutter version constraint")
+}
+
+fn parse_platform(doc: yaml.Doc, config: yaml.NodeId, name: str, os: str, implements: str) -> Platform fails { flux.Error } {
+    if doc.kind(config) != .Map { fail reject("expected a mapping") }
+    let target = optional(doc, config, "default_package", false)?
+    let native = !optional(doc, config, "pluginClass", os != "web")?.is_empty()
+    let dart = false
+    if os == "web" {
+        let file = optional(doc, config, "fileName", false)?
+        if native == file.is_empty() { fail reject("web pluginClass and fileName must appear together") }
+    } else {
+        dart = !optional(doc, config, "dartPluginClass", false)?.is_empty()
+        let file = optional(doc, config, "dartFileName", true)?
+        if !file.is_empty() && !dart { fail reject("dartFileName requires dartPluginClass") }
+        if os == "android" {
+            let package = optional(doc, config, "package", true)?
+            if native == package.is_empty() { fail reject("Android pluginClass and package must appear together") }
+        }
+        if os == "windows" && field(doc, config, "supportedVariants") is .Some(variants) && !doc.is_null(variants) {
+            if doc.kind(variants) != .Seq { fail reject("supportedVariants must be a list of strings") }
+            let child = doc.first_child(variants)
+            while child is .Some(id) {
+                if string(doc, doc.resolve(id) ?? id).is_none() { fail reject("supportedVariants must be a list of strings") }
+                child = doc.next_child(variants, id)
+            }
+        }
+        let ffi = flag(doc, config, "ffiPlugin")?
+        let shared = (os == "macos" || os == "ios") && flag(doc, config, "sharedDarwinSource")?
+        native = native || ffi || shared
+    }
+    let inline = native || dart
+    if target.is_empty() {
+        if !inline { fail reject("expected an inline implementation or default_package") }
+    } else {
+        let explicit_self = target == name && implements == name && dart && !native
+        if !explicit_self && (inline || !implements.is_empty() || target == name) {
+            fail reject("default_package $target conflicts with an inline implementation, implements, or the package itself")
+        }
+    }
+    let interface = if implements.is_empty() { name.clone() } else { implements.clone() }
+    Platform { name: name.clone(), os: os.clone(), interface, target, inline }
+}
+
+fn collect(entry: Declaration, mut platforms: Map<str, Platform>) fails { flux.Error } {
+    let doc = entry.doc
+    let name = entry.name
+    let spec = entry.plugin
+    check_constraint(doc, entry.root)?
+    if !package_name(name) { fail reject("invalid plugin package name $name") }
+    if doc.kind(spec) != .Map { fail reject("expected a mapping") }
+    for key in ["androidPackage", "iosPrefix", "pluginClass"] {
+        if doc.get(spec, key).is_some() { fail reject("legacy or mixed plugin declarations are unsupported") }
+    }
+    let implements = optional(doc, spec, "implements", true)?
+    let fields = field(doc, spec, "platforms") ?? fail reject("expected a nonempty platforms mapping")
+    if doc.kind(fields) != .Map || doc.first_child(fields).is_none() { fail reject("expected a nonempty platforms mapping") }
+    let child = doc.first_child(fields)
+    while child is .Some(key) {
+        let os = string(doc, doc.resolve(key) ?? key) ?? ""
+        match os {
+            "android" | "ios" | "linux" | "macos" | "windows" | "web" => {},
+            _ => fail reject("unsupported platform $os"),
+        }
+        let value = doc.next_child(fields, key) ?? fail reject("expected a mapping")
+        let platform = try { parse_platform(doc, doc.resolve(value) ?? value, name, os, implements)? } catch {
+            flux.Error { message, .. } => fail reject("$os: $message"),
+        }
+        platforms.insert("$name:$os", platform)
+        child = doc.next_child(fields, value)
+    }
+}
+
+fn candidate(mut choices: Map<str, str>, key: str, name: str) fails { flux.Error } {
+    if choices.get_view(key) is .Some(previous) {
+        if previous != name { fail reject("plugin $key has competing implementations $previous and $name") }
+    } else { choices.insert(key.clone(), name.clone()) }
+}
+
+pub fn validate(closure: Map<str, str>) -> bool needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let host = match std.os.target() { .Windows => "windows", .MacOs => "macos", _ => "linux" }
+    let required = false
+    let declarations = Vec.new<Declaration>()
+    for name in closure.keys_view() {
+        let .Some(dir) = closure.get_view(name) else { continue }
+        let text = std.sys.Fs.read_text("$dir/pubspec.yaml")?
+        let doc = yaml.parse_with(text, yaml.Options { allow_duplicate_keys: false, validate_aliases: true }) ?? fail reject("invalid pubspec for $name")
+        let .Some(root) = doc.root_id() else { continue }
+        let .Some(flutter) = field(doc, root, "flutter") else { continue }
+        let .Some(plugin) = field(doc, flutter, "plugin") else { continue }
+        if field(doc, plugin, "platforms") is .Some(fields) && field(doc, fields, host) is .Some(config) && doc.get(config, "dartPluginClass").is_some() {
+            required = true
+        }
+        declarations.push(Declaration { name: name.clone(), doc, root, plugin })
+    }
+    // Stock test tooling does not perform registration on these JIT paths. Only a host
+    // Dart plugin makes us require a qualified SDK and an unambiguous plugin graph.
+    if !required { return false }
+    let platforms = Map.new<str, Platform>()
+    for entry in declarations {
+        try { collect(entry, mut platforms)? } catch {
+            flux.Error { message, .. } => fail reject("plugin ${entry.name}: $message"),
+        }
+    }
+    let choices = Map.new<str, str>()
+    for key in platforms.keys_view() {
+        let .Some(p) = platforms.get_view(key) else { continue }
+        if p.inline { candidate(mut choices, "${p.interface}:${p.os}", p.name)? }
+        if p.target.is_empty() { continue }
+        if platforms.get_view("${p.target}:${p.os}") is .Some(target) && target.inline && (target.interface == p.name || target.interface == p.target) {
+            candidate(mut choices, key, p.target)?
+        } else { fail reject("plugin $key: default package ${p.target} has no compatible inline implementation") }
+    }
+    true
+}

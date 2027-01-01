@@ -1,0 +1,432 @@
+namespace flux.inspect
+
+struct InspectOptions {
+    json: bool = false
+    dev: bool = false
+    limit: u64 = 10
+    operands: Vec<str> = []
+}
+
+// The parent parser has already validated flags, arity and limit values.
+fn inspect_options(command: str, args: Vec<str>) -> InspectOptions {
+    let options = InspectOptions {}
+    let positional = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional { options.operands.push(arg.clone()); continue }
+        match arg {
+            "--" => positional = true,
+            "--json" => options.json = true,
+            "--dev" if command == "deps" => options.dev = true,
+            "--limit" if command == "search" => {
+                options.limit = std.text.parse_u64(args[i]) ?? 10
+                i += 1
+            },
+            _ => options.operands.push(arg.clone()),
+        }
+    }
+    options
+}
+
+pub fn execute(cmd: str, root: str, args: Vec<str>, verbose: bool) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let options = inspect_options(cmd, args)
+    let rendered = match cmd {
+        "search" => search(std.text.join(options.operands, " "), options.limit, options.json)?,
+        "info" => {
+            if options.operands.is_empty() {
+                fail flux.Error { message: "the following required arguments were not provided:\n  <PACKAGE>" }
+            }
+            format_info(metadata(options.operands[0], flux.project.DEFAULT_HOST, flux.project.metadata_cache(), true, true)?, options.json)?
+        },
+        "deps" => {
+            let project = locked_project(root, verbose)?
+            format_deps(project.manifest.deps, dependency_graph(project)?, options.dev, options.json)
+        },
+        "outdated" => format_outdated(outdated(locked_project(root, verbose)?)?, options.json),
+        _ => fail flux.Error { message: "unknown command `$cmd`" },
+    }
+    std.sys.Stdio.write_out(rendered)?
+    0
+}
+
+fn locked_project(root: str, verbose: bool) -> flux.Project
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let project = flux.project.load(root, "", verbose)?
+    let lock = std.path.join_in(std.path.host_flavor(), root, "pubspec.lock")
+    if flux.project.file_stat(lock).is_none() { fail flux.Error { message: "no pubspec.lock; run `flux get` first" } }
+    project
+}
+
+struct TreeEntry { version: str, children: Vec<str> }
+
+fn names(deps: Vec<flux.Dependency>, dev: bool) -> Vec<str> {
+    let result: Vec<str> = []
+    for dep in deps { if dep.dev == dev { result.push(dep.name.clone()) } }
+    result
+}
+
+fn dependency_graph(project: flux.Project) -> Map<str, TreeEntry> needs { std.sys.Fs } fails { flux.Error } {
+    let graph = Map.new<str, TreeEntry>()
+    for pkg in project.locked {
+        let children: Vec<str> = if pkg.dir == "" { [] } else {
+            try {
+                let file = std.path.join_in(std.path.host_flavor(), pkg.dir, "pubspec.yaml")
+                let manifest = flux.project.parse(std.sys.Fs.read_text(file)?, pkg.dir)?
+                names(manifest.deps, false)
+            } catch { flux.Error { .. } | std.sys.IoError { .. } | std.Malformed { .. } => [] }
+        }
+        graph.insert(pkg.dep.name.clone(), TreeEntry { version: flux.version.format_version(pkg.manifest.version)?, children })
+    }
+    graph
+}
+
+fn tree_text(deps: Vec<str>, graph: Map<str, TreeEntry>, depth: u64, mut ancestors: Vec<str>, mut text: str) {
+    let indent = std.text.repeat("  ", depth)
+    for name in deps {
+        if ancestors.contains(name) { text.push("$indent$name (circular)\n"); continue }
+        if graph.get_view(name) is .Some(entry) {
+            text.push("$indent$name ${entry.version}\n")
+            if !entry.children.is_empty() {
+                ancestors.push(name.clone())
+                tree_text(entry.children, graph, depth + 1, mut ancestors, mut text)
+                let _ = try ancestors.pop()
+            }
+        } else { text.push("$indent$name (not installed)\n") }
+    }
+}
+
+fn tree_json(deps: Vec<str>, graph: Map<str, TreeEntry>, mut ancestors: Vec<str>) -> std.json.Value {
+    let map = std.json.object()
+    for name in deps {
+        let node = std.json.object()
+        let entry = graph.get_view(name)
+        if ancestors.contains(name) { node.push("circular", .Bool { value: true }) }
+        else if entry is .Some(pkg) && !pkg.children.is_empty() {
+            ancestors.push(name.clone())
+            node.push("dependencies", tree_json(pkg.children, graph, mut ancestors))
+            let _ = try ancestors.pop()
+        }
+        let version: std.json.Value = if entry is .Some(pkg) { .Str { value: pkg.version.clone() } } else { .Null }
+        node.push("version", version)
+        map.push(name, node.finish())
+    }
+    map.finish()
+}
+
+fn format_deps(deps: Vec<flux.Dependency>, graph: Map<str, TreeEntry>, dev: bool, json: bool) -> str {
+    let ancestors: Vec<str> = []
+    if json {
+        let root = std.json.object()
+        root.push("dependencies", tree_json(names(deps, false), graph, mut ancestors))
+        if dev { root.push("devDependencies", tree_json(names(deps, true), graph, mut ancestors)) }
+        return json_line(root.finish())
+    }
+    let text = "dependencies:\n"
+    tree_text(names(deps, false), graph, 1, mut ancestors, mut text)
+    if dev {
+        text.push("dev dependencies:\n")
+        tree_text(names(deps, true), graph, 1, mut ancestors, mut text)
+    }
+    text
+}
+
+fn json_line<T: std.Json>(payload: T) -> str {
+    let text = std.json.encode_pretty(payload)
+    text.push("\n")
+    text
+}
+
+struct Environment { sdk: str = "", flutter: str = "" }
+struct Release {
+    version: str
+    retracted: bool
+    environment: Environment
+    index: u64
+}
+struct Metadata {
+    name: str
+    description: Option<str>
+    homepage: Option<str>
+    repository: Option<str>
+    versions: Vec<Release>
+    latest: Option<u64>
+    environment: Option<InfoEnvironment>
+}
+
+fn field(node: std.json.DocNode, name: str) -> Option<str> {
+    if node.get(name) is .Some(value) { value.as_str() } else { .None }
+}
+
+fn constraint_field(node: std.json.DocNode, key: str) -> str fails { flux.Error } {
+    let .Some(value) = node.get(key) else { return "" }
+    let text = if value.kind() == .Number { value.encode() } else {
+        let .Some(s) = value.as_str() else { return "" }
+        s
+    }
+    try { flux.version.format_constraint(text)? } catch {
+        flux.Error { message, .. } => fail flux.Error { message: "invalid environment.$key: $message" },
+    }
+}
+
+fn environment(pubspec: std.json.DocNode) -> Environment fails { flux.Error } {
+    let .Some(node) = pubspec.get("environment") else { return Environment {} }
+    if node.is_null() { return Environment {} }
+    if node.is_object() {
+        return Environment { sdk: constraint_field(node, "sdk")?, flutter: constraint_field(node, "flutter")? }
+    }
+    if node.as_str() is .Some(text) { return Environment { sdk: flux.version.format_constraint(text)? } }
+    fail flux.Error { message: "`environment` must be a mapping" }
+}
+
+fn parse_metadata(raw: str, full_info: bool) -> Metadata fails { flux.Error } {
+    let document = try { std.json.Doc.parse(raw)? } catch {
+        std.json.Bad { .. } => fail flux.Error { message: "invalid JSON metadata" },
+    }
+    let root = document.root()
+    let .Some(name) = field(root, "name") else { fail flux.Error { message: "missing package name" } }
+    let .Some(entries) = root.get("versions") else { fail flux.Error { message: "package `$name` has no versions" } }
+    if !entries.is_array() { fail flux.Error { message: "package `$name` has no versions" } }
+    let versions = Vec.with_capacity<Release>(entries.len())
+    let first_error: Option<str> = .None
+    for i in 0..entries.len() {
+        let .Some(entry) = entries.at(i) else { continue }
+        let .Some(text) = field(entry, "version") else { continue }
+        let version = flux.version.format_version(text)?
+        let .Some(pubspec) = entry.get("pubspec") else { continue }
+        if field(entry, "archive_url").is_none() { fail flux.Error { message: "missing archive_url for $name $version" } }
+        let env: Option<Environment> = try { .Some(environment(pubspec)?) } catch {
+            flux.Error { message, .. } => {
+                if first_error.is_none() { first_error = .Some(message.clone()) }
+                .None
+            },
+        }
+        let .Some(eligible) = env else { continue }
+        let retracted = if entry.get("retracted") is .Some(value) { value.as_bool() ?? false } else { false }
+        versions.push(Release { version, retracted, environment: eligible, index: i })
+    }
+    if versions.is_empty() && first_error is .Some(reason) { fail flux.Error { message: "no usable versions of `$name`: $reason" } }
+    versions.sort_by { a, b =>
+        let order = flux.version.compare(b.version, a.version)?
+        if order < 0 { .Less } else if order > 0 { .Greater } else { .Equal }
+    }?
+    let description: Option<str> = .None
+    let homepage: Option<str> = .None
+    let repository: Option<str> = .None
+    if root.get("latest") is .Some(latest) && latest.get("pubspec") is .Some(pubspec) {
+        description = field(pubspec, "description")
+        homepage = field(pubspec, "homepage")
+        repository = field(pubspec, "repository")
+    }
+    if description.is_none() { description = field(root, "description") }
+    let latest = latest_index(versions)
+    let environment: Option<InfoEnvironment> = if full_info && latest is .Some(index) { info_environment(entries, versions[index]) } else { .None }
+    Metadata { name, description, homepage, repository, versions, latest, environment }
+}
+
+priv fn metadata(name: str, url: str, cache: str, serve_fresh: bool, full_info: bool) -> Metadata
+    needs { std.sys.Fs, std.sys.Clock, flux.registry.Transport } fails { flux.Error } {
+    try {
+        flux.registry.fetch_package(name, url, cache, serve_fresh) { body =>
+            try { parse_metadata(body, full_info)? } catch {
+                flux.Error { message, .. } => fail flux.Error { message: "parsing metadata for `$name`: $message" },
+            }
+        }?
+    } catch {
+        std.Malformed { .. } => fail flux.Error { message: "invalid UTF-8 in metadata for `$name`" },
+        _ => ?,
+    }
+}
+
+fn prerelease(version: str) -> bool { (version.find("-") ?? version.len()) < (version.find("+") ?? version.len()) }
+
+fn latest_index(versions: Vec<Release>) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..versions.len() {
+        let release = versions[i]
+        if release.retracted { continue }
+        if !prerelease(release.version) { return .Some(i) }
+        if first.is_none() { first = .Some(i) }
+    }
+    if first.is_none() && !versions.is_empty() { return .Some(0) }
+    first
+}
+
+fn latest_required(meta: Metadata) -> u64 fails { flux.Error } {
+    meta.latest ?? fail flux.Error { message: "package `${meta.name}` has no published versions" }
+}
+
+fn upgradable(meta: Metadata, constraint: str, dart: str, flutter: str) -> Option<str> fails { flux.Error } {
+    let first: Option<str> = .None
+    for release in meta.versions {
+        if release.retracted || !flux.version.matches(constraint, release.version)? { continue }
+        let env = release.environment
+        if !flux.version.sdk_matches(env.sdk, dart)? || !flux.version.flutter_matches(env.flutter, env.sdk, flutter, false)? { continue }
+        if !prerelease(release.version) { return .Some(release.version.clone()) }
+        if first.is_none() { first = .Some(release.version.clone()) }
+    }
+    first
+}
+
+@derive(std.Json)
+struct OutdatedRow { current: str, latest: str, name: str, upgradable: Option<str> = .None }
+
+fn outdated(project: flux.Project) -> Vec<OutdatedRow>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error } {
+    let cache = flux.project.metadata_cache()
+    let installed = Map.new<str, u64>()
+    for i in 0..project.locked.len() { installed.insert(project.locked[i].dep.name.clone(), i) }
+    let hosted = Vec.new<u64>()
+    for i in 0..project.manifest.deps.len() { if project.manifest.deps[i].source == "hosted" { hosted.push(i) } }
+    let result = std.tasks.all_n(hosted.len(), 16) { i =>
+        try {
+            let dep = project.manifest.deps[hosted[i]]
+            let info = metadata(dep.name, dep.url, cache, false, false)?
+            let latest = info.versions[latest_required(info)?].version
+            let current = if installed.lookup(dep.name) is .Some(j) { project.locked[j].manifest.version.clone() } else { "—" }
+            OutdatedRow { name: dep.name.clone(), current, upgradable: upgradable(info, dep.constraint, project.dart, project.flutter)?, latest: latest.clone() }
+        }
+    }?
+    result.sort_by { a, b => a.name.cmp(b.name) }
+    result
+}
+
+fn column(mut text: str, value: str, width: u64) {
+    text.push(value)
+    let len = std.text.char_count(value)
+    if width > len { text.push(std.text.repeat(" ", width - len)) }
+}
+
+fn print_row(mut text: str, name: str, current: str, upgradable: str, latest: str, width: u64, heading: bool) {
+    column(mut text, name, width)
+    text.push("  ")
+    column(mut text, current, 10)
+    text.push("  ")
+    column(mut text, upgradable, 10)
+    text.push("  ")
+    // Rust's Version formatter doesn't honor padding, but the header is a string.
+    if heading { column(mut text, latest, 10) } else { text.push(latest) }
+    text.push("\n")
+}
+
+fn format_outdated(rows: Vec<OutdatedRow>, json: bool) -> str {
+    if json { return json_line(rows) }
+    let width = 7u64
+    for row in rows { width = std.num.max(width, row.name.len()) }
+    let text = ""
+    print_row(mut text, "Package", "Current", "Upgradable", "Latest", width, true)
+    for row in rows { print_row(mut text, row.name, row.current, row.upgradable ?? "—", row.latest, width, false) }
+    text
+}
+
+@derive(std.Json)
+struct SearchRow { description: Option<str> = .None, name: str, version: Option<str> = .None }
+
+fn query_is_blank(query: str) -> bool {
+    for ch in query.chars() { if !std.text.is_whitespace(ch) { return false } }
+    true
+}
+
+fn search_url(query: str) -> str {
+    let url = "https://pub.dev/api/search?q="
+    std.enc.push_percent_bytes(mut url, query, .Form)
+    url
+}
+
+fn search_names(raw: str, limit: u64) -> Vec<str> fails { flux.Error } {
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => fail flux.Error { message: "decoding response from https://pub.dev/api/search" } }
+    let .Some(packages) = doc.root().get("packages") else { fail flux.Error { message: "unexpected search response" } }
+    if !packages.is_array() { fail flux.Error { message: "unexpected search response" } }
+    let names = Vec.with_capacity<str>(std.num.min(packages.len(), limit))
+    for i in 0..packages.len() {
+        if names.len() == limit { break }
+        if packages.at(i) is .Some(package) && field(package, "package") is .Some(name) { names.push(move name) }
+    }
+    names
+}
+
+fn search(query: str, limit: u64, json: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, flux.registry.Transport }
+    fails { flux.Error, std.Malformed } {
+    if query_is_blank(query) { fail flux.Error { message: "provide a search query" } }
+    let names = search_names(flux.registry.search_text(search_url(query), query)?, limit)?
+    let cache = flux.project.metadata_cache()
+    let rows = std.tasks.for_n_bounded(names.len(), 16) { i =>
+        let info: Option<Metadata> = try metadata(names[i], flux.project.DEFAULT_HOST, cache, true, false)
+        if info is .Some(meta) {
+            let version: Option<str> = if meta.latest is .Some(index) { .Some(meta.versions[index].version.clone()) } else { .None }
+            SearchRow { name: meta.name.clone(), version, description: meta.description.clone() }
+        } else { SearchRow { name: names[i].clone() } }
+    }
+    format_search(query, rows, json)
+}
+
+fn format_search(query: str, rows: Vec<SearchRow>, json: bool) -> str {
+    if json { return json_line(rows) }
+    if rows.is_empty() { return "No packages found for `$query`.\n" }
+    let text = ""
+    for row in rows {
+        let version = row.version ?? ""
+        text.push("${row.name} $version")
+        if row.description is .Some(description) { text.push(" — $description") }
+        text.push("\n")
+    }
+    text
+}
+
+@derive(std.Json)
+struct InfoEnvironment { flutter: Option<str>, sdk: Option<str> }
+
+@derive(std.Json)
+struct Info {
+    description: Option<str>
+    environment: Option<InfoEnvironment>
+    homepage: Option<str>
+    latest: str
+    name: str
+    repository: Option<str>
+    versions: Vec<str>
+}
+
+fn info_environment(entries: std.json.DocNode, release: Release) -> Option<InfoEnvironment> {
+    let .Some(entry) = entries.at(release.index) else { return .None }
+    let .Some(pubspec) = entry.get("pubspec") else { return .None }
+    // Full-pubspec errors suppress the environment but don't affect the release list.
+    let full: Option<flux.Manifest> = try flux.project.parse(pubspec.encode(), "")
+    if full.is_none() { return .None }
+    let env = release.environment
+    .Some(InfoEnvironment {
+        flutter: if env.flutter == "" { .None } else { .Some(env.flutter.clone()) },
+        sdk: if env.sdk == "" { .None } else { .Some(env.sdk.clone()) },
+    })
+}
+
+fn format_info(meta: Metadata, json: bool) -> str fails { flux.Error } {
+    let latest = meta.versions[latest_required(meta)?]
+    let environment = meta.environment
+    let limit = if json { meta.versions.len() } else { std.num.min(10u64, meta.versions.len()) }
+    let versions = Vec.with_capacity<str>(limit)
+    for i in 0..limit { versions.push(meta.versions[i].version.clone()) }
+    if json {
+        return json_line(Info {
+            description: meta.description.clone(), environment: environment.clone(),
+            homepage: meta.homepage.clone(), latest: latest.version.clone(), name: meta.name.clone(),
+            repository: meta.repository.clone(), versions,
+        })
+    }
+    let text = "${meta.name} ${latest.version}\n"
+    if meta.description is .Some(value) { text.push("$value\n") }
+    if meta.homepage is .Some(value) { text.push("Homepage: $value\n") }
+    if meta.repository is .Some(value) { text.push("Repository: $value\n") }
+    if environment is .Some(env) {
+        if env.sdk is .Some(value) { text.push("Dart SDK: $value\n") }
+        if env.flutter is .Some(value) { text.push("Flutter SDK: $value\n") }
+    }
+    text.push("Versions: ${std.text.join(versions, ", ")}\n")
+    text
+}

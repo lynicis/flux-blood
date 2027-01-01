@@ -1,0 +1,116 @@
+namespace flux.shaders
+
+// None means we can't prove every input. An empty name is a known non-include directive.
+fn include_name(text: str, start: u64) -> Option<str> {
+    let stop = start
+    while stop < text.len() && text.byte(stop) != 10 && text.byte(stop) != 13 { stop += 1 }
+    let directive = std.text.trim_start_view(text[start..stop])
+    let end = 0u64
+    while end < directive.len() && (std.text.is_ascii_alnum(directive.byte(end)) || directive.byte(end) == '_') { end += 1 }
+    match directive[0..end] {
+        "define" | "undef" | "if" | "elif" | "else" | "endif" | "ifdef" | "ifndef" | "version" | "extension" | "line" | "pragma" | "error" => return .Some(""),
+        "" if directive.is_empty() => return .Some(""),
+        "include" => {},
+        _ => return .None,
+    }
+    let arg = std.text.trim_start_view(directive[end..directive.len()])
+    let delimiter = if arg.starts_with("<") { ">" } else if arg.starts_with("\"") { "\"" } else { return .None }
+    let close = arg.find_from(delimiter, 1) ?? return .None
+    let name = arg[1..close]
+    if name.contains("/*") || name.contains("*/") || name.contains(":") { return .None }
+    for c in std.text.chars(name) { if std.text.is_whitespace(c) { return .None } }
+    let begin = 0u64
+    loop {
+        let slash = name.find_from("/", begin) ?? name.len()
+        let part = name[begin..slash]
+        if part.is_empty() || part == "." || part == ".." { return .None }
+        if slash == name.len() { break }
+        begin = slash + 1
+    }
+    .Some(name.clone())
+}
+
+// Includes are looked up in the working directory, then the source's parent, then
+// shader_lib. Remember misses as well: adding an earlier candidate shadows a hit.
+fn scan(root: str, library: str, source: str) -> Vec<str>
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let parent = std.path.parent(source) ?? fail error("missing shader source directory")
+    let dirs = [root.clone(), parent, library.clone()]
+    let pending: Vec<str> = [source.clone()]
+    let seen = Set.new<str>()
+    let files = Set.new<str>()
+    loop {
+        let path = pending.pop() ?? break
+        flux.cancel.check()?
+        if !seen.insert(path.clone()) { continue }
+        let resolved = std.sys.Fs.resolve(path) ?? return []
+        let _ = files.insert(path.clone())
+        let _ = files.insert(resolved.clone())
+        let text = try { std.sys.Fs.read_text(resolved)? } catch {
+            std.sys.IoError { kind, path: file } => {
+                if path != source { return [] }
+                fail std.sys.IoError { kind, path: file }
+            },
+            std.Malformed { .. } => return [],
+        }
+        // Both backends can select different branches. Scan even inactive directives,
+        // but don't reuse a generation if token splicing or macros obscure the paths.
+        if text.contains("\\") || text.contains("\u{0}") || text.contains("%:") || text.contains("??=") { return [] }
+        let pos = 0u64
+        loop {
+            let start = text.find_from("#", pos) ?? break
+            pos = start + 1
+            let .Some(name) = include_name(text, pos) else { return [] }
+            if name.is_empty() { continue }
+            for dir in dirs {
+                let candidate = std.path.join(dir, name)
+                if seen.contains(candidate) { break }
+                let _ = files.insert(candidate.clone())
+                let info = try {
+                    std.sys.Fs.stat(std.sys.Fs.resolve(candidate)?)?
+                } catch {
+                    std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => continue,
+                    std.sys.IoError { .. } => return [],
+                }
+                if info.kind != .File || info.len == 0 { return [] }
+                pending.push(candidate)
+                break
+            }
+        }
+    }
+    let paths = files.items()
+    paths.sort()
+    paths
+}
+
+pub fn inputs(sdk: flux.probe.Sdk, root: str, source: str) -> Vec<str>
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    scan(root, compiler(sdk)?.library, source)?
+}
+
+// impellerc emits unquoted paths, including spaces, and reports working-directory
+// includes as ./name. Check its actual reads against the conservative source scan.
+fn depfile_matches(text: str, output: str, root: str, source: str, paths: Vec<str>) -> bool {
+    let prefix = "$output: "
+    if !text.starts_with(prefix) { return false }
+    let data = std.text.trim_end_view(text)
+    let pos = prefix.len()
+    let has_source = false
+    while pos < data.len() {
+        let tail = data[pos..data.len()]
+        let next = pos
+        for path in paths {
+            let n = if tail.starts_with(path) { path.len() }
+                else if tail.starts_with("./") && path.starts_with(root) && path.len() > root.len() && path.byte(root.len()) == '/' && tail[1..tail.len()].starts_with(path[root.len()..path.len()]) {
+                    1 + path.len() - root.len()
+                } else { continue }
+            if n < tail.len() && tail.byte(n) != ' ' { continue }
+            if next != pos { return false }
+            if path == source { has_source = true }
+            next = pos + n
+        }
+        if next == pos { return false }
+        pos = next + 1
+    }
+    has_source
+}

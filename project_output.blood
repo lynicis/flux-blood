@@ -1,0 +1,130 @@
+namespace flux.project
+
+@derive(std.Eq, std.Json)
+pub struct ConfigEntry {
+    name: str
+    rootUri: str
+    packageUri: str
+    languageVersion: str
+}
+
+@derive(std.Json)
+struct Config {
+    configVersion: u64
+    packages: Vec<ConfigEntry>
+    generated: str = ""
+    generator: str = ""
+    generatorVersion: str = ""
+}
+
+@derive(std.Json)
+struct GraphEntry {
+    name: str
+    version: str
+    dependencies: Vec<str>
+    @std.Json(omit_empty)
+    devDependencies: Vec<str> = []
+}
+
+@derive(std.Json)
+struct Graph {
+    roots: Vec<str>
+    packages: Vec<GraphEntry>
+    configVersion: u64
+}
+
+pub struct Outputs {
+    config: Vec<ConfigEntry>
+    graph: str
+    pubspec: str
+    overrides: Option<str>
+}
+
+fn dependency_names(manifest: flux.Manifest, dev: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    for dep in manifest.deps {
+        if dep.dev == dev { names.push(dep.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+fn config_entry(manifest: flux.Manifest, root_uri: str) -> ConfigEntry fails { flux.Error } {
+    ConfigEntry {
+        name: manifest.name.clone(),
+        rootUri: root_uri.clone(),
+        packageUri: "lib/",
+        languageVersion: flux.version.language_version(manifest.sdk)?,
+    }
+}
+
+fn build_outputs(project: flux.Project, packages: Vec<flux.Package>) -> Outputs
+    needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text(join(project.root, "pubspec.yaml"))?
+    let overrides = read_optional(join(project.root, "pubspec_overrides.yaml"))?
+    let config: Vec<ConfigEntry> = []
+    let nodes: Vec<GraphEntry> = []
+    for pkg in packages {
+        if pkg.dir == "" { fail flux.Error { message: "no directory for `${pkg.dep.name}`" } }
+        config.push(config_entry(pkg.manifest, flux.file_uri(pkg.dir))?)
+        nodes.push(GraphEntry { name: pkg.manifest.name.clone(), version: pkg.manifest.version.clone(), dependencies: dependency_names(pkg.manifest, false) })
+    }
+    let root = project.manifest
+    config.push(config_entry(root, "../")?)
+    nodes.push(GraphEntry { name: root.name.clone(), version: explicit_version(source), dependencies: dependency_names(root, false), devDependencies: dependency_names(root, true) })
+    let graph = std.json.encode_pretty(Graph { roots: [root.name.clone()], packages: nodes, configVersion: 1 })
+    graph.push("\n")
+    Outputs { config: config, graph: graph, pubspec: source, overrides: overrides }
+}
+
+pub fn write_outputs(root: str, flutter: str, packages: Vec<ConfigEntry>, graph: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = join(root, ".dart_tool")
+    std.sys.Fs.make_dir_all(dir)?
+    let config = join(dir, "package_config.json")
+    if !config_matches(config, packages) {
+        let generated = std.time.format_rfc3339(std.sys.Clock.wall())
+        let text = std.json.encode_pretty(Config { configVersion: 2, packages: packages.clone(), generated: generated, generator: "flux", generatorVersion: "0.3.0" })
+        text.push("\n")
+        std.sys.Fs.write_atomic(config, text)?
+    }
+    write_if_changed(join(dir, "package_graph.json"), graph)?
+    if flutter != "" { write_if_changed(join(dir, "version"), "$flutter\n")? }
+}
+
+fn config_matches(path: str, packages: Vec<ConfigEntry>) -> bool needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = raw else { return false }
+    let config: Option<Config> = try std.json.decode<Config>(text)
+    config is .Some(existing) && existing.configVersion == 2 && existing.generator == "flux" && existing.packages == packages
+}
+
+fn write_if_changed(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let previous: Option<str> = try std.sys.Fs.read_text(path)
+    if previous is .Some(current) && current == text { return }
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+pub fn write(project: flux.Project, packages: Vec<flux.Package>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let outputs = build_outputs(project, packages)?
+    let lock = lock_render(project, packages)?
+    write_if_changed(join(project.root, "pubspec.lock"), lock)?
+    publish_outputs(project, packages, outputs, lock)?
+}
+
+pub fn write_locked(project: flux.Project, packages: Vec<flux.Package>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let .Some(lock) = project.lock_text else { fail flux.Error { message: "missing lockfile snapshot" } }
+    let outputs = build_outputs(project, packages)?
+    if std.sys.Fs.read_text(join(project.root, "pubspec.lock"))? != lock {
+        fail flux.Error { message: "pubspec.lock changed while resolving dependencies; run `flux get` again" }
+    }
+    publish_outputs(project, packages, outputs, lock)?
+}
+
+fn publish_outputs(project: flux.Project, packages: Vec<flux.Package>, outputs: Outputs, lock: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    write_outputs(project.root, project.flutter, outputs.config, outputs.graph)?
+    flux.warm.record(project, packages, outputs, lock)
+}

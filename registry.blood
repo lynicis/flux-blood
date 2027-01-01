@@ -1,0 +1,226 @@
+namespace flux.registry
+
+pub shareable extern service Transport {
+    fn get(url: [u8], etag: [u8], limit: u64, json: i32) -> u64 = "flux_http_get"
+    fn status(handle: u64) -> i32 = "flux_http_status"
+    fn len(handle: u64, headers: i32) -> u64 = "flux_http_len"
+    fn copy(handle: u64, headers: i32, mut output: [u8]) = "flux_http_copy"
+    fn close(handle: u64) = "flux_http_close"
+}
+
+priv struct Response { status: i32, body: Vec<u8> = [], headers: str = "" }
+
+priv fn response_bytes(handle: u64, headers: i32) -> Vec<u8> needs { Transport } {
+    let data = Vec.zeroed_u8(Transport.len(handle, headers))
+    let output = data.view_of_mut()
+    Transport.copy(handle, headers, mut output)
+    data
+}
+
+priv fn http_address(url: str, subject: str) -> std.url.Url fails { flux.Error } {
+    let address: Option<std.url.Url> = try std.url.parse(url)
+    let .Some(address) = address else { fail flux.Error { message: "invalid URL while requesting $subject" } }
+    if address.host == "" || (address.scheme != "https" && address.scheme != "http") {
+        fail flux.Error { message: "unsupported URL while requesting $subject" }
+    }
+    address
+}
+
+priv fn request(url: str, etag: str, subject: str, json: bool) -> Response needs { Transport } fails { flux.Error } {
+    let address = http_address(url, subject)?
+    let host = if address.port is .Some(port) { "${address.scheme}://${address.host}:$port" } else { "${address.scheme}://${address.host}" }
+    let headers = if json { 1i32 } else { 0i32 }
+    let limit = if json { 64u64 * 1024 * 1024 } else { 512u64 * 1024 * 1024 }
+    let handle = Transport.get(address.text, etag, limit, headers)
+    if handle == 0 { fail flux.Error { message: "could not start HTTP request to $host for $subject" } }
+    defer Transport.close(handle)
+    let status = Transport.status(handle)
+    if status < 0 { fail flux.Error { message: "HTTP request to $host for $subject failed (curl ${-status})" } }
+    if status == 404 { fail flux.Error { message: "$subject was not found on $host" } }
+    if status == 304 && json { return Response { status, headers: std.text.from_utf8_lossy(response_bytes(handle, 1)) } }
+    if status < 200 || status >= 300 { fail flux.Error { message: "$host returned HTTP $status for $subject" } }
+    let response = Response { status, body: response_bytes(handle, 0) }
+    if json { response.headers = std.text.from_utf8_lossy(response_bytes(handle, 1)) }
+    response
+}
+
+priv fn registry_text(url: str, subject: str) -> str needs { Transport } fails { flux.Error, std.Malformed } {
+    let response = request(url, "", subject, true)?
+    if response.status == 304 { fail flux.Error { message: "registry returned HTTP 304 without cached metadata" } }
+    std.text.from_utf8(response.body)?
+}
+
+pub fn text(url: str) -> str needs { Transport } fails { flux.Error, std.Malformed } {
+    registry_text(url, "registry metadata")?
+}
+
+pub fn search_text(url: str, query: str) -> str needs { Transport } fails { flux.Error, std.Malformed } {
+    registry_text(url, "package `$query`")?
+}
+
+priv fn join(base: str, path: str) -> str { std.path.join_in(std.path.host_flavor(), base, path) }
+priv fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+priv fn leaf(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? "" }
+
+priv fn package_name(name: str) fails { flux.Error } {
+    let bytes: [u8] = name
+    if bytes.len > 0 {
+        for b in bytes {
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '_' {
+                fail flux.Error { message: "invalid package name `$name`" }
+            }
+        }
+        return
+    }
+    fail flux.Error { message: "invalid package name `$name`" }
+}
+
+priv fn host_base(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { "https://pub.dev" } else { url[0..end] }
+}
+
+priv fn json_string(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+priv fn parse_releases(dep: flux.Dependency, cache: str, body: str) -> Vec<flux.Package> fails { flux.Error } {
+    let name = dep.name
+    let doc = try { std.json.Doc.parse(body)? } catch {
+        _ => fail flux.Error { message: "invalid registry metadata for `$name`" },
+    }
+    let root = doc.root()
+    if json_string(root, "name") != name { fail flux.Error { message: "registry metadata does not describe package `$name`" } }
+    let .Some(entries) = root.get("versions") else { fail flux.Error { message: "package `$name` has no versions" } }
+    if !entries.is_array() { fail flux.Error { message: "package `$name` has no versions" } }
+    let packages = Vec.with_capacity<flux.Package>(entries.len())
+    let base = host_base(dep.url)
+    let first_error = ""
+    for i in 0..entries.len() {
+        let .Some(entry) = entries.at(i) else { continue }
+        let release_version = json_string(entry, "version")
+        if release_version == "" { continue }
+        if !flux.version.valid_hosted(release_version) { fail flux.Error { message: "invalid release version for `$name`" } }
+        let version = flux.version.format_version(release_version)?
+        let .Some(pubspec) = entry.get("pubspec") else { continue }
+        let archive = json_string(entry, "archive_url")
+        if archive == "" { fail flux.Error { message: "missing archive_url for $name $version" } }
+        let archive_url = try { std.url.resolve("$base/api/packages/$name", archive)? } catch {
+            _ => fail flux.Error { message: "invalid archive URL for $name $version" },
+        }
+        if archive_url.scheme != "http" && archive_url.scheme != "https" {
+            fail flux.Error { message: "unsupported archive URL for $name $version" }
+        }
+        let dir = flux.project.cache_dir(cache, name, version, dep.url)
+        let parsed: Option<flux.Manifest> = try { .Some(flux.project.parse(pubspec.encode(), "")?) } catch {
+            flux.Error { message, .. } => { if first_error == "" { first_error = message.clone() }; .None },
+        }
+        let .Some(manifest) = parsed else { continue }
+        if manifest.name != name { continue }
+        manifest.version = version.clone()
+        let retracted = if entry.get("retracted") is .Some(value) { value.as_bool() ?? false } else { false }
+        let sha256 = json_string(entry, "archive_sha256")
+        if entry.get("archive_sha256") is .Some(value) && !value.is_null() && sha256.is_empty() {
+            fail flux.Error { message: "invalid SHA-256 for $name $version" }
+        }
+        packages.push(flux.Package { dep: dep.clone(), manifest, dir, sha256, archive: archive_url.text, retracted })
+    }
+    if packages.is_empty() && first_error != "" { fail flux.Error { message: "no usable versions of `$name`: $first_error" } }
+    packages.sort_by { a, b =>
+        let cmp = flux.version.compare(b.manifest.version, a.manifest.version)?
+        if cmp < 0 { .Less } else if cmp > 0 { .Greater } else { .Equal }
+    }?
+    packages
+}
+
+priv struct Policy { etag: str = "", expires_at: Option<u64> = .None, store: bool = true }
+
+priv fn cache_policy(headers: str, now: u64) -> Policy {
+    let policy = Policy {}
+    let max_age: Option<u64> = .None
+    let no_cache = false
+    let age = 0u64
+    for line in std.text.split(headers, "\n") {
+        let split = line.find(":") ?? line.len()
+        if split == line.len() { continue }
+        let key = line[0..split].lower()
+        let value = std.text.trim(line[split + 1..])
+        match key {
+            "etag" => { if value.len() <= 8192 && !value.contains("\0") { policy.etag = value.clone() } }
+            "age" => { age = std.text.parse_u64(value) ?? 0 }
+            "cache-control" => {
+                if value.lower().contains("no-store") { policy.store = false }
+                for directive in std.text.split(value, ",") {
+                    let text = std.text.trim(directive)
+                    if text.lower() == "no-cache" { no_cache = true }
+                    let at = text.find("=") ?? text.len()
+                    if at < text.len() && std.text.trim(text[0..at]).lower() == "max-age" {
+                        let n = std.text.trim(text[at + 1..])
+                        let parsed: Option<u64> = if n.len() >= 2 && n.starts_with("\"") && n.ends_with("\"") {
+                            try std.text.parse_u64(n[1..n.len() - 1])
+                        } else { try std.text.parse_u64(n) }
+                        if parsed.is_some() { max_age = parsed }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if policy.store && !no_cache && max_age is .Some(seconds) {
+        let capped = std.num.min(seconds, 86400u64)
+        policy.expires_at = .Some(now + if age < capped { capped - age } else { 0 })
+    }
+    policy
+}
+
+priv fn write_metadata(path: str, policy: Policy, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !policy.store { std.sys.Fs.remove(path)?; return }
+    let etag = if policy.etag == "" { "null" } else { std.json.encode(policy.etag) }
+    let expires = if policy.expires_at is .Some(when) { "$when" } else { "null" }
+    std.sys.Fs.make_dir_all(parent(path))?
+    std.sys.Fs.write_atomic(path, "{\"etag\":$etag,\"expires_at\":$expires,\"body\":$body}")?
+}
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1000000000i64
+    if now < 0 { 0 } else { now.to_u64() }
+}
+
+pub fn fetch_package<T>(name: str, url: str, cache_root: str, serve_fresh: bool, parse: |str| -> T from { parse } fails E) -> T
+    needs { Transport, std.sys.Fs, std.sys.Clock } fails { flux.Error, std.Malformed, E } {
+    package_name(name)?
+    let base = host_base(url)
+    let subject = "package `$name`"
+    let _ = http_address(base, subject)?
+    let host = leaf(parent(flux.project.cache_dir("", name, "0.0.0", url)))
+    let path = if cache_root == "" { "" } else { join(join(cache_root, host), "$name-versions.json") }
+    let raw = if path == "" { "" } else { std.sys.Fs.read_text(path) ?? "" }
+    let record: Option<std.json.Doc> = if raw == "" { .None } else { try std.json.Doc.parse(raw) }
+    let etag = ""
+    if record is .Some(doc) && doc.root().get("body") is .Some(cached) {
+        if serve_fresh && doc.root().get("expires_at") is .Some(expiry) && (expiry.as_u64() ?? 0) > wall_seconds() {
+            return parse(cached.encode())?
+        }
+        etag = json_string(doc.root(), "etag")
+    }
+    let tag = if etag.len() <= 8192 && !etag.contains("\r") && !etag.contains("\n") && !etag.contains("\0") { etag } else { "" }
+    let response = request("$base/api/packages/$name", tag, subject, true)?
+    let body = if response.status == 304 {
+        if record is .Some(doc) && doc.root().get("body") is .Some(cached) { cached.encode() }
+        else { fail flux.Error { message: "registry returned HTTP 304 without cached metadata for `$name`" } }
+    } else { std.text.from_utf8(response.body)? }
+    let result = parse(body)?
+    if path != "" {
+        let policy = cache_policy(response.headers, wall_seconds())
+        if response.status == 304 && policy.etag == "" { policy.etag = tag.clone() }
+        write_metadata(path, policy, body) ?? ()
+    }
+    result
+}
+
+pub fn releases(dep: flux.Dependency, cache: str, metadata: str) -> Vec<flux.Package>
+    needs { Transport, std.sys.Fs, std.sys.Clock } fails { flux.Error, std.Malformed } {
+    // Resolution always asks the server about new versions, even while a record is fresh.
+    fetch_package(dep.name, dep.url, metadata, false) { body => parse_releases(dep, cache, body)? }?
+}

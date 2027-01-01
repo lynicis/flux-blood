@@ -1,0 +1,251 @@
+namespace flux.resolver
+
+priv fn fixture(name: str, version: str, deps: Vec<flux.Dependency>) -> flux.Package {
+    return hosted_fixture(name, version, deps, "https://pub.dev")
+}
+
+priv fn hosted_fixture(name: str, version: str, deps: Vec<flux.Dependency>, host: str) -> flux.Package {
+    flux.Package {
+        dep: flux.Dependency { name: name.clone(), url: host.clone() }
+        manifest: flux.Manifest { name: name.clone(), version: version.clone(), sdk: "^3.0.0", deps: deps.clone() }
+    }
+}
+
+priv fn fixture_project(deps: Vec<flux.Dependency>, locked: Vec<flux.Package>) -> flux.Project {
+    flux.Project {
+        root: "/app"
+        manifest: flux.Manifest { name: "app", sdk: "^3.0.0", deps: deps.clone() }
+        cache: "/unused"
+        dart: "3.8.0"
+        locked: locked.clone()
+    }
+}
+
+priv fn package_version(packages: Vec<flux.Package>, name: str) -> str {
+    for pkg in packages { if pkg.dep.name == name { return pkg.manifest.version.clone() } }
+    return ""
+}
+
+test "solver targeted upgrade keeps other locks and all same-registry downgrade floors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let host = "http://127.0.0.1:9000"
+        let one = flux.Dependency { name: "shared", url: host.clone(), constraint: "^1.0.0" }
+        let two = flux.Dependency { name: "shared", url: host.clone(), constraint: "^2.0.0" }
+        let plugin = flux.Dependency { name: "plugin", url: host.clone(), constraint: "^1.0.0" }
+        let other = flux.Dependency { name: "other", url: host.clone() }
+        let releases: Vec<flux.Package> = [
+            hosted_fixture("plugin", "1.0.0", [two.clone()], host),
+            hosted_fixture("plugin", "1.1.0", [two], host),
+            hosted_fixture("plugin", "1.2.0", [one], host),
+            hosted_fixture("shared", "1.0.0", [], host),
+            hosted_fixture("shared", "2.0.0", [], host),
+            hosted_fixture("shared", "2.1.0", [], host),
+            hosted_fixture("other", "1.0.0", [], host),
+            hosted_fixture("other", "1.1.0", [], host),
+        ]
+        let project = fixture_project([plugin, other], [releases[0].clone(), releases[4].clone(), releases[6].clone()])
+        let selective = resolve_with(project, true, ["plugin"], false, releases)?
+        assert package_version(selective, "plugin") == "1.1.0"
+        assert package_version(selective, "other") == "1.0.0"
+        assert package_version(selective, "shared") == "2.0.0"
+        let all = resolve_with(project, true, [], false, releases)?
+        assert package_version(all, "plugin") == "1.1.0"
+        assert package_version(all, "shared") == "2.1.0"
+        assert package_version(all, "other") == "1.1.0"
+        project.locked = all
+        project.manifest.deps[0].constraint = "1.2.0"
+        let outcome = try resolve_with(project, true, [], false, releases)
+        assert outcome.is_err()
+        let recovered = resolve_with(project, false, [], false, releases)?
+        assert package_version(recovered, "shared") == "1.0.0"
+    }
+}
+
+test "solver backtracks through conflicting transitive registries without retaining rejected sources" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let same = flux.Dependency { name: "shared" }
+        let different = flux.Dependency { name: "shared", url: "https://other.example/" }
+        let project = fixture_project([flux.Dependency { name: "alpha" }, flux.Dependency { name: "beta" }], [])
+        let releases: Vec<flux.Package> = [
+            fixture("alpha", "1.0.0", [same.clone()]), fixture("alpha", "2.0.0", [different]),
+            fixture("beta", "1.0.0", [same]),
+            fixture("shared", "1.0.0", []), hosted_fixture("shared", "1.0.0", [], "https://other.example"),
+        ]
+        let packages = resolve_with(project, false, [], false, releases)?
+        assert packages[0].dep.name == "alpha"
+        assert packages[0].manifest.version == "1.0.0"
+        assert packages[2].dep.name == "shared"
+        assert packages[2].dep.url == "https://pub.dev"
+    }
+}
+
+test "solver retries a package at a new host after a rejected version used another host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let project = fixture_project([flux.Dependency { name: "alpha" }], [])
+        let bad = flux.Dependency { name: "shared", url: "https://other.example", constraint: "^2.0.0" }
+        let good = flux.Dependency { name: "shared", constraint: "^1.0.0" }
+        let back = flux.Dependency { name: "alpha", constraint: "1.0.0" }
+        let packages = resolve_with(project, false, [], false, [
+            fixture("alpha", "2.0.0", [bad]), fixture("alpha", "1.0.0", [good]),
+            hosted_fixture("shared", "1.0.0", [], "https://other.example"),
+            fixture("shared", "1.2.0", [back]),
+        ])?
+        assert package_version(packages, "alpha") == "1.0.0"
+        assert package_version(packages, "shared") == "1.2.0"
+    }
+}
+
+test "solver ignores transitive dev dependencies and unused overrides and labels reachable overrides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let project = fixture_project([flux.Dependency { name: "alpha", dev: true }], [])
+        project.manifest.overrides = [
+            flux.Dependency { name: "shared", constraint: "2.0.0" },
+            flux.Dependency { name: "unreachable_override" },
+        ]
+        let parent = fixture("alpha", "1.0.0", [
+            flux.Dependency { name: "shared", constraint: "^1.0.0", url: "https://other.example" },
+            flux.Dependency { name: "unreachable_dev", dev: true },
+        ])
+        let packages = resolve_with(project, false, [], false, [parent, fixture("shared", "2.0.0", [])])?
+        assert packages.len() == 2
+        assert packages[0].label == "direct dev"
+        assert packages[1].label == "direct overridden"
+        assert packages[1].manifest.version == "2.0.0"
+    }
+}
+
+test "solver excludes incompatible and retracted releases but keeps retracted exact or locked versions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let project = fixture_project([flux.Dependency { name: "alpha" }], [])
+        let releases: Vec<flux.Package> = [fixture("alpha", "1.1.0", []), fixture("alpha", "1.0.0", []),
+            fixture("alpha", "2.0.0-beta", []), fixture("alpha", "2.0.0", [])]
+        releases[0].retracted = true
+        releases[3].manifest.sdk = "^4.0.0"
+        assert package_version(resolve_with(project, false, [], false, releases)?, "alpha") == "1.0.0"
+        project.locked = [releases[0].clone()]
+        assert package_version(resolve_with(project, false, [], false, releases)?, "alpha") == "1.1.0"
+        project.locked = []
+        project.manifest.deps[0].constraint = ">=1.1.0 <=1.1.0"
+        assert package_version(resolve_with(project, false, [], false, releases)?, "alpha") == "1.1.0"
+    }
+}
+
+test "solver rejects hosted relative paths before resolving against the process directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let project = fixture_project([flux.Dependency { name: "alpha" }], [])
+        let parent = fixture("alpha", "1.0.0", [flux.Dependency { name: "local", source: "path", path: "." }])
+        let outcome = try resolve_with(project, false, [], false, [parent])
+        let .Err(error) = outcome else { assert false; return }
+        assert error.message.contains("path dependency of a hosted package")
+    }
+}
+
+test "solver can find a transitive exact pin for an otherwise retracted release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let project = fixture_project([flux.Dependency { name: "alpha" }, flux.Dependency { name: "beta" }], [])
+        let retired = fixture("alpha", "1.0.0", [])
+        retired.retracted = true
+        let pinned = fixture("beta", "1.0.0", [flux.Dependency { name: "alpha", constraint: "1.0.0" }])
+        let packages = resolve_with(project, false, [], false, [retired, pinned, fixture("beta", "2.0.0", [])])?
+        assert package_version(packages, "alpha") == "1.0.0"
+        assert package_version(packages, "beta") == "1.0.0"
+    }
+}
+
+test "solver has no downgrade floor when a dependency changes registry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let old = fixture("alpha", "2.0.0", [])
+        let project = fixture_project([flux.Dependency { name: "alpha", url: "https://new.example/" }], [old])
+        let packages = resolve_with(project, true, [], false, [hosted_fixture("alpha", "1.0.0", [], "https://new.example")])?
+        assert packages[0].manifest.version == "1.0.0"
+        assert packages[0].dep.url == "https://new.example"
+    }
+}
+
+test "solver verifies effective direct lock edges before any archive fetch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let alpha = fixture("alpha", "1.0.0", [])
+        alpha.label = "direct overridden"
+        let root_dep = flux.Dependency { name: "alpha", constraint: "^2.0.0", url: "https://unused.example" }
+        let project = fixture_project([root_dep], [alpha])
+        project.manifest.overrides = [flux.Dependency { name: "alpha", constraint: "^1.0.0", url: "https://pub.dev/" }]
+        verify_direct_lock(project)?
+        project.locked[0].label = "direct main"
+        assert (try verify_direct_lock(project)).is_err()
+        project.locked[0].label = "direct overridden"
+        project.locked[0].manifest.version = "2.0.0"
+        assert (try verify_direct_lock(project)).is_err()
+        project.locked[0].manifest.version = "1.0.0"
+        project.locked[0].dep.url = "https://different.example"
+        assert (try verify_direct_lock(project)).is_err()
+    }
+}
+
+test "solver offline lock validates reachable dependencies and rejects stale and orphan entries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let temp = std.r#test.TempDir.with_prefix("flux-resolver")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("alpha")?
+        std.sys.Fs.make_dir_all(path)?
+        let pkg_spec = std.path.join(path, "pubspec.yaml")
+        let dep = flux.Dependency { name: "alpha", source: "path", path: path.clone() }
+        let locked = flux.Package {
+            dep: dep.clone(), dir: path
+            manifest: flux.Manifest { name: "alpha", version: "1.0.0" }, label: "direct main"
+        }
+        let project = fixture_project([dep], [locked])
+        project.root = temp.path().clone()
+        std.sys.write_text(temp.join("pubspec.lock")?, "packages: {}\n")?
+        std.sys.write_text(pkg_spec, "name: alpha\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\n")?
+        assert package_version(solve(project, false, [], true)?, "alpha") == "1.0.0"
+        std.sys.write_text(pkg_spec, "name: alpha\nversion: 1.0.0\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  missing: any\n")?
+        let missing: Option<Vec<flux.Package>> = try solve(project, false, [], true)
+        assert missing.is_none()
+        project.manifest.deps = []
+        let orphan: Option<Vec<flux.Package>> = try solve(project, false, [], true)
+        assert orphan.is_none()
+    }
+}
+
+test "solver offline keeps a Git commit pin and rejects a checkout escape or malformed hash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let temp = std.r#test.TempDir.with_prefix("flux-resolver")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let project = fixture_project([], [])
+        project.root = temp.path().clone()
+        project.cache = temp.path().clone()
+        let local = join(project.cache, "git/alpha-$hash/modules/plugin")
+        let outside = join(project.cache, "outside")
+        std.sys.Fs.make_dir_all(local)?
+        std.sys.Fs.make_dir_all(outside)?
+        let manifest = "name: alpha\nversion: 1.1.0\nenvironment:\n  sdk: ^3.0.0\n"
+        std.sys.write_text(join(local, "pubspec.yaml"), manifest)?
+        std.sys.write_text(join(outside, "pubspec.yaml"), manifest)?
+        std.sys.write_text(join(project.root, "pubspec.lock"), "packages: {}\n")?
+        let dep = flux.Dependency {
+            name: "alpha", source: "git", url: "https://git.example/a.git", git_ref: "main", path: "modules/plugin"
+        }
+        let pinned = flux.Package {
+            dep: dep.clone(), resolved_ref: hash.clone(), dir: local
+            manifest: flux.Manifest { name: "alpha", version: "1.1.0" }, label: "direct main"
+        }
+        project.manifest.deps.push(dep)
+        project.locked.push(pinned)
+        let hydrated = solve(project, false, [], true)?
+        assert hydrated[0].dep.git_ref == "main"
+        assert hydrated[0].resolved_ref == hash
+        project.manifest.deps[0].path = "../../outside"
+        project.locked[0].dep.path = "../../outside"
+        let escaped: Option<Vec<flux.Package>> = try solve(project, false, [], true)
+        assert escaped.is_none()
+        let bogus = join(project.cache, "git/alpha-not-a-commit")
+        std.sys.Fs.make_dir_all(bogus)?
+        std.sys.write_text(join(bogus, "pubspec.yaml"), manifest)?
+        project.manifest.deps[0].path = "."
+        project.locked[0].dep.path = "."
+        project.locked[0].resolved_ref = "not-a-commit"
+        let bad_hash: Option<Vec<flux.Package>> = try solve(project, false, [], true)
+        assert bad_hash.is_none()
+    }
+}

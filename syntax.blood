@@ -1,0 +1,230 @@
+namespace flux.syntax
+
+@derive(Eq)
+pub enum Value { Int { n: i64 }, Bool { b: bool }, String { s: str }, Void }
+
+pub fn Value.ty(v: Value) -> str {
+    match v { .Int { .. } => "int", .Bool { .. } => "bool", .String { .. } => "String", .Void => "void" }
+}
+
+pub fn Value.display(v: Value) -> str {
+    match v { .Int { n } => "$n", .Bool { b } => "$b", .String { s } => std.json.encode(s), .Void => "void" }
+}
+
+// Expression IDs belong to the defining library, including nested callback bodies.
+pub struct Library { directives: Vec<Directive>, functions: Vec<Function>, exprs: Vec<Expr> }
+pub struct Directive { line: u64, uri: str, exported: bool }
+pub struct Function { line: u64, name: str, params: Vec<(str, str)>, result: str, body: Vec<Stmt> }
+pub struct Stmt { line: u64, kind: Statement }
+pub enum Statement {
+    Local { declared: str, name: str, initializer: Option<u64>, mutable: bool },
+    Assign { name: str, value: u64 }, Return { value: Option<u64> }, Eval { value: u64 },
+}
+pub struct Expr { line: u64, kind: Expression }
+pub enum Expression {
+    Literal { value: Value }, Local { name: str }, Call { name: str, args: Vec<u64> }, Callback { body: Vec<Stmt> },
+    Negate { arg: u64 }, Not { arg: u64 }, Binary { op: str, left: u64, right: u64 },
+}
+
+struct Parser { path: str, tokens: Vec<Token>, pos: u64 = 0, exprs: Vec<Expr> = [] }
+
+fn Parser.expected(p: Parser, want: str) -> flux.Error {
+    let token = p.tokens[p.pos]
+    let found = match token.kind {
+        .End => "end of file",
+        .Quoted => std.json.encode(token.text),
+        _ => "`${token.text}`",
+    }
+    diagnostic(p.path, token.line, "expected $want, found $found (unsupported or invalid Dart)")
+}
+
+fn Parser.at(p: Parser, text: str) -> bool {
+    let token = p.tokens[p.pos]
+    (token.kind == .Word || token.kind == .Symbol) && token.text == text
+}
+
+fn Parser.eat(mut p: Parser, text: str) -> bool {
+    if !p.at(text) { return false }
+    p.pos += 1
+    true
+}
+
+fn Parser.need(mut p: Parser, text: str) fails { flux.Error } {
+    if !p.eat(text) { fail p.expected("`$text`") }
+}
+
+fn Parser.ty(mut p: Parser) -> str fails { flux.Error } {
+    if p.at("int") || p.at("bool") || p.at("String") || p.at("void") {
+        p.pos += 1
+        return p.tokens[p.pos-1].text.clone()
+    }
+    fail p.expected("a supported type (`int`, `bool`, `String`, `void`)")
+}
+
+const RESERVED: str = " _ abstract as assert async augment await base bool break case catch class const continue covariant default deferred do dynamic else enum export extends extension external factory false final finally for Function get hide if implements import in int interface is late library macro mixin native new null of on operator part required rethrow return sealed set show static String super switch sync this throw true try type typedef var void when while with yield "
+
+fn Parser.name(mut p: Parser) -> str fails { flux.Error } {
+    let t = p.tokens[p.pos]
+    if t.kind != .Word { fail p.expected("an identifier") }
+    if RESERVED.contains(" ${t.text} ") { fail p.expected("a supported identifier") }
+    p.pos += 1
+    t.text.clone()
+}
+
+fn Parser.add(mut p: Parser, line: u64, move kind: Expression) -> u64 {
+    let id = p.exprs.len()
+    p.exprs.push(Expr { line, kind: move kind })
+    id
+}
+
+fn Parser.prefix(mut p: Parser, depth: u64) -> u64 fails { flux.Error } {
+    let line = p.tokens[p.pos].line
+    if depth >= 64 { fail diagnostic(p.path, line, "expression nesting limit exceeded") }
+    let kind = p.tokens[p.pos].kind
+    if kind == .Quoted {
+        let s = p.tokens[p.pos].text.clone()
+        p.pos += 1
+        return p.add(line, .Literal { value: .String { s } })
+    }
+    if kind == .Number {
+        let n = std.num.parse_i64(p.tokens[p.pos].text) ?? fail diagnostic(p.path, line, "integer literal exceeds signed 64-bit range")
+        p.pos += 1
+        return p.add(line, .Literal { value: .Int { n } })
+    }
+    if p.at("true") || p.at("false") {
+        let b = p.at("true")
+        p.pos += 1
+        return p.add(line, .Literal { value: .Bool { b } })
+    }
+    if p.eat("-") {
+        let t = p.tokens[p.pos]
+        if t.kind == .Number && (std.num.parse_u64(t.text) ?? 0) == 9223372036854775808u64 {
+            p.pos += 1
+            return p.add(line, .Literal { value: .Int { n: std.i64.MIN } })
+        }
+        let arg = p.prefix(depth + 1)?
+        return p.add(line, .Negate { arg })
+    }
+    if p.eat("!") {
+        let arg = p.prefix(depth + 1)?
+        return p.add(line, .Not { arg })
+    }
+    if p.eat("(") {
+        if p.eat(")") {
+            let body = p.block(depth + 1)?
+            return p.add(line, .Callback { body })
+        }
+        let inner = p.expr(0, depth + 1)?
+        p.need(")")?
+        return inner
+    }
+    if kind != .Word { fail p.expected("a supported expression") }
+    let name = p.name()?
+    if !p.eat("(") { return p.add(line, .Local { name }) }
+    let args = Vec.new<u64>()
+    while !p.eat(")") {
+        args.push(p.expr(0, depth + 1)?)
+        if !p.eat(",") { p.need(")")?; break }
+    }
+    p.add(line, .Call { name, args })
+}
+
+fn Parser.expr(mut p: Parser, minimum: u64, depth: u64) -> u64 fails { flux.Error } {
+    let start = p.pos
+    let left = p.prefix(depth)?
+    loop {
+        let token = p.tokens[p.pos]
+        if token.kind != .Symbol { break }
+        let precedence = match token.text { "==" | "!=" => 1u64, "+" | "-" => 2u64, "*" | "%" => 3u64, _ => break }
+        if precedence < minimum { break }
+        let line = token.line
+        if p.pos - start >= 128 { fail diagnostic(p.path, line, "expression chain limit exceeded") }
+        let op = token.text.clone()
+        p.pos += 1
+        let right = p.expr(precedence + 1, depth + 1)?
+        left = p.add(line, .Binary { op, left, right })
+        if precedence == 1 { break }
+    }
+    left
+}
+
+fn Parser.statement(mut p: Parser, depth: u64) -> Statement fails { flux.Error } {
+    if p.eat("return") {
+        if p.at(";") { return .Return { value: .None } }
+        return .Return { value: .Some(p.expr(0, depth)?) }
+    }
+    if p.eat("late") {
+        let declared = p.ty()?
+        if declared == "void" { fail p.expected("a non-void local type") }
+        return .Local { declared, name: p.name()?, initializer: .None, mutable: true }
+    }
+    let inferred = p.eat("var")
+    let fixed = !inferred && p.eat("final")
+    let typed = !inferred && (p.at("int") || p.at("bool") || p.at("String"))
+    if inferred || fixed || typed {
+        let declared = if typed { p.ty()? } else { "" }
+        let name = p.name()?
+        p.need("=")?
+        return .Local { declared, name, initializer: .Some(p.expr(0, depth)?), mutable: !fixed }
+    }
+    if p.tokens[p.pos].kind == .Word && p.tokens[p.pos+1].kind == .Symbol && p.tokens[p.pos+1].text == "=" {
+        let name = p.name()?
+        p.pos += 1
+        return .Assign { name, value: p.expr(0, depth)? }
+    }
+    .Eval { value: p.expr(0, depth)? }
+}
+
+fn Parser.block(mut p: Parser, depth: u64) -> Vec<Stmt> fails { flux.Error } {
+    p.need("{")?
+    let body = Vec.new<Stmt>()
+    while !p.eat("}") {
+        let line = p.tokens[p.pos].line
+        let kind = p.statement(depth)?
+        p.need(";")?
+        body.push(Stmt { line, kind })
+    }
+    body
+}
+
+fn Parser.function(mut p: Parser) -> Function fails { flux.Error } {
+    let line = p.tokens[p.pos].line
+    let result = p.ty()?
+    let name = p.name()?
+    p.need("(")?
+    let params = Vec.new<(str, str)>()
+    while !p.eat(")") {
+        let ty = p.ty()?
+        if ty == "void" { fail p.expected("a non-void parameter") }
+        params.push((ty, p.name()?))
+        if !p.eat(",") { p.need(")")?; break }
+    }
+    let body: Vec<Stmt> = if result != "void" && p.eat("=>") {
+        let value = p.expr(0, 0)?
+        p.need(";")?
+        [Stmt { line: p.exprs[value].line, kind: .Return { value: .Some(value) } }]
+    } else { p.block(0)? }
+    Function { line, name, result, params, body }
+}
+
+pub fn parse(path: str, source: str) -> Library fails { flux.Error } {
+    let p = Parser { path: path.clone(), tokens: lex(path, source)? }
+    if p.eat("library") && !p.eat(";") {
+        let _ = p.name()?
+        while p.eat(".") { let _ = p.name()? }
+        p.need(";")?
+    }
+    let directives = Vec.new<Directive>()
+    loop {
+        let exported = p.eat("export")
+        if !exported && !p.eat("import") { break }
+        let token = p.tokens[p.pos]
+        if token.kind != .Quoted { fail p.expected("an import or export URI string") }
+        directives.push(Directive { line: token.line, uri: token.text.clone(), exported })
+        p.pos += 1
+        p.need(";")?
+    }
+    let functions = Vec.new<Function>()
+    while p.tokens[p.pos].kind != .End { functions.push(p.function()?) }
+    Library { directives, functions, exprs: p.exprs }
+}

@@ -1,0 +1,143 @@
+namespace flux.hooks
+
+const MANIFEST: str = "NativeAssetsManifest.json"
+
+@derive(std.Json)
+struct Library { source: str, name: str, digest: str }
+@derive(std.Json)
+struct Stamp { basis: str, libraries: Vec<str> }
+
+pub linear struct Prepared {
+    pub launches: Vec<str>
+    pub hooks: str
+    pub native: str
+    pub native_us: u64
+    pub libraries: str
+    priv cache: str
+    priv pin: std.os.Fd
+}
+
+pub fn release(move prepared: Prepared) needs { std.sys.Fs } {
+    let Prepared { pin, cache, .. } = move prepared
+    std.sys.Fs.close_quiet(move pin)
+    flux.bundle.try_reap(cache)
+}
+
+fn loader_manifest(target: str, code: Vec<Code>, dir: str) -> str fails { flux.Error } {
+    if code.is_empty() { return r#"{"format-version":[1,0,0],"native-assets":{}}"# }
+    let paths = Map.new<str, Vec<str>>()
+    for asset in code {
+        if paths.contains(asset.id) { fail error("duplicate code asset ID ${asset.id}") }
+        let path: Vec<str> = match asset.mode {
+            "dynamic_loading_bundle" => ["absolute", "$dir/${basename(asset.file)?}"],
+            "dynamic_loading_system" => ["system", asset.uri.clone()],
+            "dynamic_loading_process" => ["process"],
+            "dynamic_loading_executable" => ["executable"],
+            _ => fail error("unsupported hook code asset link mode"),
+        }
+        paths.insert(asset.id.clone(), path)
+    }
+    "{\"format-version\":[1,0,0],\"native-assets\":{${std.json.encode(target)}:${std.json.encode(paths)}}}"
+}
+
+fn native_basis(sdk: flux.probe.Sdk, target: str, libraries: Vec<Library>, tools: Apple) -> str
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    hash.update("flux-native-v1:$target:${tools.identity}")
+    feed(mut hash, sdk.root)
+    feed(mut hash, std.json.encode(libraries))
+    for file in sdk_versions(sdk) { hash.update(file_digest(file)?) }
+    std.enc.hex_32(hash.finish())
+}
+
+fn installed_digests(dir: str, libraries: Vec<Library>) -> Vec<str>
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    if std.sys.Fs.lstat(dir)?.kind != .Dir || std.sys.Fs.list(dir)?.len() != libraries.len() { fail error("unexpected native library directory contents") }
+    let result = Vec.new<str>()
+    for library in libraries {
+        let file = "$dir/${library.name}"
+        if std.sys.Fs.lstat(file)?.kind != .File { fail error("invalid installed native library $file") }
+        result.push(flux.bundle.hash_file(file)?)
+    }
+    result
+}
+
+fn try_pin(cache: str, dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    try { .Some(flux.bundle.pin_acquire(cache, dir)?) } catch {
+        flux.Error { .. } | std.sys.IoError { .. } => .None,
+    }
+}
+
+fn reusable(dir: str, basis: str, manifest: str, libraries: Vec<Library>) -> bool
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.lstat("$dir/manifest.json")?.kind != .File || std.sys.Fs.lstat("$dir/$MANIFEST")?.kind != .File { return false }
+    let stamp = std.json.decode<Stamp>(std.sys.Fs.read_text("$dir/manifest.json")?) ?? return false
+    if stamp.basis != sha("$basis$dir\x00$manifest") || std.sys.Fs.read_text("$dir/$MANIFEST")? != manifest { return false }
+    installed_digests("$dir/libraries", libraries)? == stamp.libraries
+}
+
+fn install_native(root: str, sdk: flux.probe.Sdk, workspace: str, stage: str, refresh: bool, verbose: bool,
+                  assets: Assets, hooks: str, move launches: Vec<str>) -> Prepared
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let base = "$root/.dart_tool/flux_test/bundles/native/${sha(sdk.root)}"
+    let lock = flux.bundle.writer(base)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let cache = std.sys.Fs.resolve(base)?
+    let target = "${platform()}_${arch()?}"
+    let libraries = Vec.new<Library>()
+    for asset in assets.code {
+        if asset.mode == "dynamic_loading_bundle" {
+            let digest = assets.outputs.get(asset.file) ?? fail error("missing validated raw native library digest")
+            libraries.push(Library { source: asset.file.clone(), name: basename(asset.file)?, digest })
+        }
+    }
+    let apple = std.os.target() == .MacOs && !libraries.is_empty()
+    let tools = if apple { apple_tools(root, workspace)? } else { Apple {} }
+    let basis = native_basis(sdk, target, libraries, tools)?
+    if !refresh && flux.bundle.current_path(cache) is .Some(dir) {
+        let manifest = loader_manifest(target, assets.code, "$dir/libraries")?
+        if reusable(dir, basis, manifest, libraries) ?? false {
+            let acquired = try_pin(cache, dir)
+            if move acquired is .Some(pin) {
+                errdefer std.sys.Fs.close_quiet(move pin)
+                flux.cancel.check()?
+                std.sys.write_text("$stage/$MANIFEST", manifest)?
+                if verbose { std.sys.Stdio.eprintln("flux: Flutter native installation cache hit") }
+                return Prepared { launches: move launches, hooks: hooks.clone(), native: "hit", native_us: (std.sys.Clock.now() - start) / 1000,
+                    libraries: if libraries.is_empty() { "" } else { "$dir/libraries" }, cache, pin: move pin }
+            }
+        }
+    }
+    flux.cancel.check()?
+    let dir = flux.bundle.new_generation(cache)?
+    errdefer std.sys.Fs.remove_tree(dir) ?? ()
+    let lib = "$dir/libraries"
+    std.sys.Fs.create_dir_mode(lib, 448)?
+    let manifest = loader_manifest(target, assets.code, lib)?
+    if apple { apple_install(root, workspace, tools, lib, libraries)? }
+    else {
+        for library in libraries {
+            flux.cancel.check()?
+            let dest = "$lib/${library.name}"
+            let _ = std.sys.Fs.copy_file_with(library.source, dest, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        }
+    }
+    let installed = installed_digests(lib, libraries)?
+    for i in 0..libraries.len() {
+        let digest = if apple { file_digest(libraries[i].source)? } else { installed[i].clone() }
+        if digest != libraries[i].digest { fail error("native library changed while installing ${libraries[i].source}") }
+    }
+    if native_basis(sdk, target, libraries, tools)? != basis { fail error("SDK changed while installing native libraries") }
+    let stamp = Stamp { basis: sha("$basis$dir\x00$manifest"), libraries: installed }
+    std.sys.write_text("$dir/$MANIFEST", manifest)?
+    std.sys.write_text("$dir/manifest.json", std.json.encode(stamp))?
+    std.sys.write_text("$stage/$MANIFEST", manifest)?
+    let pin = flux.bundle.pin_acquire(cache, dir)?
+    errdefer std.sys.Fs.close_quiet(move pin)
+    flux.bundle.publish(cache, dir)?
+    if verbose { std.sys.Stdio.eprintln("flux: prepared Flutter native installation") }
+    Prepared { launches: move launches, hooks: hooks.clone(), native: if refresh { "refresh" } else { "miss" },
+        native_us: (std.sys.Clock.now() - start) / 1000, libraries: if libraries.is_empty() { "" } else { lib }, cache, pin: move pin }
+}

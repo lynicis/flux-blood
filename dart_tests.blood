@@ -1,0 +1,76 @@
+namespace flux.dart
+
+fn run_dart_test(source: str) -> bool needs { std.sys.Stdio } fails { flux.Error, std.sys.IoError } {
+    let library = flux.syntax.parse("suite.dart", source)?
+    let program = Program { modules: [Module { path: "suite.dart", source: 0, test_api: true }] }
+    run(program, [library])?
+}
+
+test "Dart test names escape terminal controls and invisible separators" {
+    assert dart_escape_debug("a\x00b\u{9b}\u{a0}\u{200b}\u{2028}\u{2060}\u{feff}\u{e000}\u{301}A\u{301}") ==
+        "a\\0b\\u{9b}\\u{a0}\\u{200b}\\u{2028}\\u{2060}\\u{feff}\\u{e000}\\u{301}A\\u{301}"
+}
+
+test "Dart callbacks share late captures across nested setup and tests" {
+    provide { std.sys.Host } {
+        assert run_dart_test(r#"
+            void main() {
+                late int total;
+                setUp(() { var n = 0; n = n + 1; expect(n, 1); total = n; });
+                group('outer', () {
+                    test('first', () { expect(total, 2); total = 9; });
+                    test('second', () { expect(total, 2); });
+                    setUp(() { total = total + 1; });
+                });
+                test('separate scope', () { expect(total, 1); });
+            }
+        "#)?
+    }
+}
+
+test "Dart validates uncalled functions before registration" {
+    provide { std.sys.Host } {
+        let error = try {
+            let _ = run_dart_test("void main() { test('never starts', () {}); }\nint unused() => missing();")?
+            ""
+        } catch { flux.Error { message, .. } => message, _ => ? }
+        assert error.starts_with("suite.dart:2:") && error.contains("unknown or unsupported function `missing`")
+    }
+}
+
+test "Dart registration honors the same recursion bound as test calls" {
+    provide { std.sys.Host } {
+        let error = try {
+            let _ = run_dart_test("void main() { group('recurring', () { main(); }); }")?
+            ""
+        } catch { flux.Error { message, .. } => message, _ => ? }
+        assert error.contains("Dart call depth limit exceeded")
+    }
+}
+
+test "Dart modulo follows Euclidean semantics for negative operands" {
+    provide { std.sys.Host } {
+        assert run_dart_test(r#"
+            void main() {
+                test('euclidean', () {
+                    expect(-5 % -3, 1);
+                    expect(-5 % 3, 1);
+                    expect(5 % -3, 2);
+                    expect(-9223372036854775808 % -1, 0);
+                });
+            }
+        "#)?
+    }
+}
+
+test "Dart assertions use active execution context through calls" {
+    provide { std.sys.Host } {
+        assert run_dart_test("void helper(int n) { expect(n, 2); } void main() { setUp(() { helper(2); }); test('helper', () { helper(2); }); }")?
+        let error = try {
+            let _ = run_dart_test("void helper() { expect(2, 2); } void main() { helper(); }")?
+            ""
+        } catch { flux.Error { message, .. } => message, _ => ? }
+        assert error.contains("`expect` is only supported inside test or setup callbacks")
+        assert !run_dart_test("void main() { test('tries to register again', () { main(); }); }")?
+    }
+}

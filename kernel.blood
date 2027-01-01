@@ -1,0 +1,270 @@
+namespace flux.kernel
+
+@derive(std.Json)
+pub struct Request {
+    sdk: flux.probe.Sdk, root: str, workspace: str, source: str, suites: Vec<str>, configs: Vec<str>,
+    defines: Vec<str>, refresh: bool, verbose: bool, daemon: bool,
+}
+
+pub linear struct Kernel { path: str, source: str, pin: std.os.Fd, pinned: bool = true }
+pub fn release(move kernel: Kernel) needs { std.sys.Fs } {
+    let Kernel { pin, .. } = move kernel
+    std.sys.Fs.close_quiet(move pin)
+}
+
+const MAX_BYTES: u64 = 536870912
+@derive(std.Json)
+struct Entry { generation: str, manifest_sha256: str, bytes: u64, last_use: u64 }
+struct Generation { dir: str, key: str, bytes: u64, rank: u64, active: bool }
+
+fn generation_name(name: str) -> bool {
+    if !name.starts_with("gen-") || name.len() != 10 { return false }
+    for i in 4..name.len() { if !std.text.is_ascii_alpha(name.byte(i)) && !std.text.is_ascii_digit(name.byte(i)) { return false } }
+    true
+}
+
+fn pin(dir: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$dir/pin.lock", .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .SharedNonBlocking)?
+    move fd
+}
+
+fn inactive(dir: str) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open("$dir/pin.lock", .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => std.sys.Fs.open("$dir/pin", .ReadNonBlockNoFollow) ?? return false,
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn next_use(index: Map<str, Entry>) -> u64 {
+    let last = 0u64
+    for entry in index.values_view() { if entry.last_use > last { last = entry.last_use } }
+    if last == std.u64.MAX { 1 } else { last + 1 }
+}
+
+// Include retired generations in both limits: a worker may outlive its index entry.
+fn evictions(state: str, key: str, size: u64, mut index: Map<str, Entry>) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, flux.Error } {
+    let candidates = Vec.new<Generation>()
+    let bytes = size
+    for folder in std.sys.Fs.list("$state/kernels")? {
+        if folder.name.len() != 64 || folder.kind != .Dir { continue }
+        let base = "$state/kernels/${folder.name}"
+        for item in std.sys.Fs.list(base)? {
+            if !generation_name(item.name) || item.kind != .Dir { continue }
+            let dir = "$base/${item.name}"
+            let len = try { std.sys.Fs.lstat("$dir/test.dill")?.len } catch {
+                std.sys.IoError { kind: .NotFound, .. } => 0u64,
+                _ => ?,
+            }
+            let active = false
+            let rank = 0u64
+            if index.get_view(folder.name) is .Some(e) {
+                active = item.name == e.generation
+                if active && folder.name != key { rank = e.last_use }
+            }
+            bytes += len
+            candidates.push(Generation { dir, bytes: len, rank, active, key: folder.name.clone() })
+        }
+    }
+    let obsolete = Vec.new<str>()
+    let count = candidates.len() + 1
+    candidates.sort_by { a, b => a.rank.cmp(b.rank) }
+    for gen in candidates {
+        if count <= 5 && bytes <= MAX_BYTES && gen.rank > 0 { break }
+        if !inactive(gen.dir) { continue }
+        if gen.active { let _ = index.remove(gen.key) }
+        obsolete.push(gen.dir.clone())
+        bytes -= gen.bytes
+        count -= 1
+    }
+    if count > 5 || bytes > MAX_BYTES { fail error("active readers prevent Flutter kernel cache admission") }
+    obsolete
+}
+
+fn discard(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
+
+fn publish(state: str, generation: str, manifest: Manifest, compiled: flux.frontend.Compiled, mut index: Map<str, Entry>) -> Kernel from {}
+    needs { std.sys.Fs } fails { std.sys.IoError, flux.Error } {
+    let bytes = std.sys.Fs.lstat(compiled.kernel)?.len
+    let obsolete = evictions(state, manifest.key, bytes, mut index)?
+    let dir = "$state/kernels/${manifest.key}/$generation"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    errdefer discard(dir)
+    let path = "$dir/test.dill"
+    let _ = std.sys.Fs.copy_file(compiled.kernel, path)?
+    let text = std.json.encode(manifest)
+    std.sys.write_text("$dir/manifest.json", text)?
+    std.sys.write_text("$dir/pin", "")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/pin"), std.path.OsPath.from_str("$dir/pin.lock"))?
+    let lock = pin(dir)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let last_use = next_use(index)
+    index.insert(manifest.key.clone(), Entry { generation: generation.clone(), manifest_sha256: sha(text), bytes, last_use })
+    std.sys.Fs.write_atomic("$state/index.json", std.json.encode(index))?
+    for old in obsolete { discard(old) }
+    std.sys.Fs.remove(compiled.kernel) ?? ()
+    Kernel { path, pin: move lock, source: compiled.source.clone() }
+}
+
+fn private_kernel(req: Request, compiled: flux.frontend.Compiled) -> Kernel from {}
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if req.verbose { std.sys.Stdio.eprintln("flux: using private Flutter kernel") }
+    let path = "${req.workspace}/test.dill"
+    std.sys.Fs.rename(compiled.kernel, path)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    Kernel { path, pin: move fd, source: compiled.source.clone(), pinned: false }
+}
+
+fn reuse(input: Inputs, state: str, entry: Entry, bootstrap: str, verbose: bool) -> Delta
+    needs { std.sys.Fs, std.sys.Stdio } {
+    if !generation_name(entry.generation) { return Delta {} }
+    let dir = "$state/kernels/${input.key}/${entry.generation}"
+    try { compare(dir, entry, input, bootstrap)? } catch {
+        flux.Error { message, .. } => { if verbose { std.sys.Stdio.eprintln("flux: $message") }; Delta {} },
+        std.sys.IoError { .. } | std.Malformed { .. } => Delta {},
+    }
+}
+
+fn recover(state: str, input: Inputs, bootstrap: str, generation: str, index: Map<str, Entry>) -> Option<Kernel> from {}
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let entry = index.get(input.key) ?? return .None
+    if entry.generation != generation { return .None }
+    let delta = reuse(input, state, entry, bootstrap, false)
+    if delta.base != generation || !delta.changed.is_empty() { return .None }
+    let dir = "$state/kernels/${input.key}/$generation"
+    let lock = pin(dir) ?? return .None
+    .Some(Kernel { path: "$dir/test.dill", pin: move lock, source: "disk" })
+}
+
+fn drain(state: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, flux.Error } {
+    let deadline = std.sys.Clock.now() + 3000000000
+    loop {
+        match move flux.daemon.lock("$state/daemon-active.lock")? {
+            .Some(fd) => { std.sys.Fs.close_quiet(move fd); return },
+            .None => (),
+        }
+        if std.sys.Clock.now() >= deadline { fail error("Compiler Daemon did not retire its compilation") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+fn prepare(req: Request, mut failures: Failures) -> Kernel from {}
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let state = "${req.root}/.dart_tool/flux_test"
+    std.sys.Fs.make_dir_all("$state/kernels")?
+    let lease = std.sys.Fs.open("$state/compilation.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lease)
+    let queued = false
+    loop {
+        flux.cancel.check()?
+        try { std.sys.Fs.lock(lease, .ExclusiveNonBlocking)?; break } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if req.verbose && !queued {
+                    std.sys.Stdio.eprintln("flux: queued Flutter compilation")
+                    if req.daemon && flux.daemon.replacing(state) { std.sys.Stdio.eprintln("flux: replacing Compiler Daemon before compiling") }
+                }
+                queued = true
+                std.sys.Clock.sleep(std.time.millis(10))
+            },
+            _ => ?,
+        }
+    }
+    drain(state)?
+    let input = inputs(req)?
+    let dir = "$state/kernels/${input.key}"
+    std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail error("invalid kernel directory") }
+    let bootstrap = "$dir/bootstrap.dart"
+    let text = std.sys.Fs.read_text("$state/index.json") ?? "{}"
+    let index = std.json.decode<Map<str, Entry>>(text) ?? Map.new<str, Entry>()
+    let delta = Delta {}
+    if !req.refresh {
+        let previous: Option<Entry> = try index.get(input.key)
+        if previous is .Some(entry) {
+            delta = reuse(input, state, entry, bootstrap, req.verbose)
+            if !delta.base.is_empty() && delta.changed.is_empty() {
+                let cached = "$dir/${entry.generation}"
+                let lock = pin(cached)?
+                let current: Entry = entry.clone()
+                current.last_use = next_use(index)
+                index.insert(input.key.clone(), current)
+                std.sys.Fs.write_atomic("$state/index.json", std.json.encode(index)) ?? ()
+                if req.verbose { std.sys.Stdio.eprintln("flux: Flutter kernel cache hit") }
+                return Kernel { path: "$cached/test.dill", pin: move lock, source: "disk" }
+            }
+        }
+    }
+    if req.verbose { std.sys.Stdio.eprintln(if req.refresh { "flux: Flutter kernel cache bypassed (--no-cache)" } else { "flux: Flutter kernel cache miss" }) }
+    if (std.sys.Fs.read_text(bootstrap) ?? "") != req.source { std.sys.Fs.write_atomic(bootstrap, req.source)? }
+    let generation = "gen-${std.enc.hex_str(std.sys.Random.bytes(3) ?? fail error("generating Flutter kernel id"))}"
+    if req.daemon && failures.recoveries == 0 {
+        let result: Option<flux.daemon.Reply> = try flux.daemon.request(req, input.key, generation)
+        match move result {
+            .Some(reply) => {
+                if !reply.diagnostic.is_empty() { fail error(reply.diagnostic) }
+                let published = "${dir}/$generation"
+                let path = if reply.pinned { "$published/test.dill" } else { "${req.workspace}/test.dill" }
+                let lock = if reply.pinned { pin(published)? } else { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }
+                if req.verbose { std.sys.Stdio.eprintln("flux: Compiler Daemon built Flutter kernel") }
+                return Kernel { path, pin: move lock, pinned: reply.pinned, source: reply.source }
+            },
+            .None => {
+                drain(state)?
+                flux.cancel.check()?
+                failures.recoveries += 1
+                if req.verbose { std.sys.Stdio.eprintln("flux: Compiler Daemon unavailable; recovering statelessly") }
+                if inputs(req)?.key != input.key { fail error("Flutter compilation inputs changed during daemon recovery") }
+                index = std.json.decode<Map<str, Entry>>(std.sys.Fs.read_text("$state/index.json") ?? "{}") ?? Map.new<str, Entry>()
+                match move recover(state, input, bootstrap, generation, index) {
+                    .Some(ready) => return move ready,
+                    .None => (),
+                }
+            },
+        }
+    }
+    let resident = flux.daemon.empty()
+    defer flux.daemon.close(move resident)
+    build_locked(req, state, input, bootstrap, dir, delta, generation, mut index, -1, mut resident, std.sys.Clock.wall())?
+}
+
+pub fn serve(req: Request, key: str, generation: str, peer: i64, mut resident: flux.daemon.Resident) -> Kernel from {}
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let input = inputs(req)?
+    if input.key != key || !generation_name(generation) { fail error("Flutter compilation inputs changed before daemon request") }
+    let state = "${req.root}/.dart_tool/flux_test"
+    let dir = "$state/kernels/$key"
+    let bootstrap = "$dir/bootstrap.dart"
+    if std.sys.Fs.read_text(bootstrap)? != req.source { fail error("Flutter compilation inputs changed before daemon request") }
+    let index = std.json.decode<Map<str, Entry>>(std.sys.Fs.read_text("$state/index.json") ?? "{}") ?? Map.new<str, Entry>()
+    let start = std.sys.Clock.wall()
+    let delta = Delta {}
+    if !req.refresh && index.get_view(key) is .Some(entry) { delta = reuse(input, state, entry, bootstrap, false) }
+    build_locked(req, state, input, bootstrap, dir, delta, generation, mut index, peer, mut resident, start)?
+}
+
+fn build_locked(req: Request, state: str, input: Inputs, bootstrap: str, dir: str, delta: Delta, generation: str,
+    mut index: Map<str, Entry>, peer: i64, mut resident: flux.daemon.Resident, start: std.time.Timestamp) -> Kernel from {}
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let defines = req.sdk.defines.clone()
+    for define in req.defines { defines.push(define.clone()) }
+    let job = flux.frontend.Job { root: req.root.clone(), workspace: dir.clone(), peer, runtime: req.sdk.runtime.clone(), snapshot: req.sdk.snapshot.clone(),
+        packages: "${req.root}/.dart_tool/package_config.json", patched: req.sdk.patched.clone(), defines }
+    let compiled = if peer >= 0 { flux.daemon.build(mut resident, move job, input.key, delta.base, delta.changed, delta.dependencies, generation)? }
+        else { flux.frontend.compile(job)? }
+    if peer >= 0 { flux.daemon.check_peer(peer)? }
+    if inputs(req)?.key != input.key { fail error("Flutter compilation inputs changed during compilation; rerun the tests") }
+    if snapshot(input, compiled, req, bootstrap, start)? is .Some(manifest) {
+        try { return publish(state, generation, manifest, compiled, mut index)? } catch {
+            flux.Error { message, .. } => { if req.verbose { std.sys.Stdio.eprintln("flux: $message") } },
+            std.sys.IoError { path, .. } => { if req.verbose { std.sys.Stdio.eprintln("flux: could not publish kernel in $path") } },
+        }
+    }
+    private_kernel(req, compiled)?
+}

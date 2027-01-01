@@ -1,0 +1,188 @@
+namespace flux.probe
+
+@derive(std.Json)
+pub struct Sdk {
+    root: str, dart: str, runtime: str, snapshot: str, patched: str, tester: str, icu: str, defines: Vec<str>,
+}
+
+fn error(message: str) -> flux.Error { flux.Error { message: message.clone() } }
+
+fn arch() -> str needs { std.sys.Env } fails { flux.Error } {
+    match std.os.host_arch() {
+        .Some(.Aarch64) => "arm64",
+        .Some(.X86_64) => "x64",
+        _ => fail error("unsupported Flutter tester host"),
+    }
+}
+
+fn platform() -> str {
+    match std.os.target() { .MacOs => "macos", .Windows => "windows", _ => "linux" }
+}
+
+pub fn discover(launcher: str, host_dart_plugin: bool) -> Sdk
+    needs { std.sys.Fs, std.sys.Env } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let path = std.sys.Fs.resolve(launcher)?
+    let windows = std.os.target() == .Windows
+    let suffix = if windows { ".exe" } else { "" }
+    let end = if windows { "/bin/flutter.bat" } else { "/bin/flutter" }
+    if !path.ends_with(end) { fail error("Flutter launcher does not identify an SDK root") }
+    let root = path[0..path.len() - end.len()].clone()
+    let host = if std.os.target() == .MacOs { "darwin-x64" } else { "${platform()}-${arch()?}" }
+    let cache = "$root/bin/cache"
+    let bin = "$cache/dart-sdk/bin"
+    let engine = "$cache/artifacts/engine"
+    let identity = std.sys.Fs.read_text("$cache/flutter.version.json")?
+    let version = std.json.Cursor.new(identity)
+    let keys = ["frameworkVersion", "channel", "repositoryUrl", "frameworkRevision", "engineRevision", "dartSdkVersion"]
+    let names = ["VERSION", "CHANNEL", "GIT_URL", "FRAMEWORK_REVISION", "ENGINE_REVISION", "DART_VERSION"]
+    let defines = Vec.new<str>()
+    let values = Vec.new<str>()
+    for i in 0..6u64 {
+        let key = keys[i]
+        let field = version.field(key) ?? fail error("invalid Flutter SDK identity: $key")
+        let value = field.as_str() ?? fail error("invalid Flutter SDK identity: $key")
+        let short = if key.ends_with("Revision") && value.len() > 10 && value.is_char_boundary(10) { 10u64 } else { value.len() }
+        defines.push("-DFLUTTER_${names[i]}=${value[0..short]}")
+        values.push(value)
+    }
+    if host_dart_plugin {
+        let known = (values[0] == "3.47.9" && values[3] == "c197ca5199e9ee5661e865596c9c07294dfab51c" && values[4] == "89c39edfdfae2949f6806e4a315c0c08522238b7" && values[5] == "3.13.7")
+            || (values[0] == "3.50.4" && values[3] == "fd84ba6db81a704a5cc59ea539c3ecc244c930b3" && values[4] == "9cd60c2018612c4602571f959abc20236181c996" && values[5] == "3.14.4")
+        if !known || values[1] != "stable" { fail error("host Dart plugins need an SDK verified for stock test behavior") }
+        if std.sys.Fs.read_text("$cache/dart-sdk/version")?.trim() != values[5] { fail error("bundled Dart SDK version does not match the verified Flutter SDK") }
+    }
+    Sdk { root, dart: "$bin/dart$suffix", runtime: "$bin/dartaotruntime$suffix", snapshot: "$bin/snapshots/frontend_server_aot.dart.snapshot",
+        patched: "$engine/common/flutter_patched_sdk", tester: "$engine/$host/flutter_tester$suffix", icu: "$engine/$host/icudtl.dat", defines }
+}
+
+@derive(Eq)
+struct Location { dir: str, lib: str, language: str }
+
+fn locations(base: str) -> Map<str, Location> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let src = std.sys.Fs.read_text("$base/package_config.json")?
+    let rows = std.json.Cursor.new(src).field("packages")?
+    let result = Map.new<str, Location>()
+    while rows.next_elem()? is .Some(item) {
+        let name = item.field("name")?.as_str()?
+        let raw = item.field("rootUri")?.as_str()?
+        let absolute = flux.admission.local_path(base, raw) ?? continue
+        let dir = std.sys.Fs.resolve(absolute) ?? continue
+        let lib = item.str_or("packageUri", "")?
+        let language = item.str_or("languageVersion", "")?
+        result.insert(name, Location { dir, lib, language })
+    }
+    result
+}
+
+struct Inputs { config: str, sources: Vec<str> }
+
+// Never execute project overrides while checking whether the SDK can speak the protocol.
+fn inputs(sdk: Sdk, root: str) -> Inputs needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let trusted = locations("${sdk.root}/packages/flutter_tools/.dart_tool")?
+    let actual = locations("$root/.dart_tool")?
+    let pending: Vec<str> = ["stack_trace", "stream_channel", "test_api"]
+    let seen = Set.new<str>()
+    let rows = Vec.new<str>()
+    let sources = Vec.new<str>()
+    while !pending.is_empty() {
+        let name = pending.pop() ?? break
+        if !seen.insert(name.clone()) { continue }
+        let .Some(loc) = trusted.get_view(name) else { fail error("SDK protocol package $name is unavailable") }
+        if actual.get_view(name) != .Some(loc) { fail error("protocol package $name differs from the selected SDK") }
+        if loc.dir == root || loc.dir.starts_with("$root/") || loc.lib != "lib/" || loc.language.is_empty() {
+            fail error("SDK protocol package $name does not have an independent library root")
+        }
+        let manifest = "${loc.dir}/pubspec.yaml"
+        let spec = yaml.parse(std.sys.Fs.read_text(manifest)?) ?? fail error("invalid SDK protocol package $name")
+        let deps = flux.admission.dependencies(spec, "dependencies", loc.dir)?
+        for key in deps.keys_view() { pending.push(key.clone()) }
+        sources.push(manifest)
+        sources.push("${loc.dir}/lib")
+        let uri = flux.file_uri("${loc.dir}/")
+        rows.push("{\"name\":${std.json.encode(name)},\"rootUri\":${std.json.encode(uri)},\"packageUri\":\"lib/\",\"languageVersion\":${std.json.encode(loc.language)}}")
+    }
+    rows.sort()
+    sources.sort()
+    Inputs { config: "{\"configVersion\":2,\"packages\":[${std.text.join(rows, ",")}]}", sources }
+}
+
+fn fingerprint(mut hash: std.crypto.Sha256, path: str, deadline: u64, depth: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { flux.Error, std.sys.IoError } {
+    if depth > 128 || std.sys.Clock.now() >= deadline { fail error("SDK probe time or depth limit exceeded") }
+    let info = std.sys.Fs.stat(path)?
+    if info.kind == .Dir {
+        let files = Vec.new<str>()
+        for entry in std.sys.Fs.list(path)? { files.push(entry.name.clone()) }
+        files.sort()
+        for file in files { fingerprint(mut hash, "$path/$file", deadline, depth + 1)? }
+        return
+    }
+    if info.kind != .File { fail error("unsupported SDK protocol file: $path") }
+    hash.update("${path.len()}:$path:${info.len}:")
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move file)?
+    let bytes = std.bytes.Bytes.with_capacity(65536)
+    while std.sys.Fs.read_some(file, mut bytes)? != 0 {
+        hash.update(bytes.view_of())
+        bytes.clear()
+    }
+}
+
+fn identity(sdk: Sdk, packages: Inputs, deadline: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { flux.Error, std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    hash.update("flux-blood-probe-1:${platform()}:${arch()?}:${packages.config}")
+    let files = [sdk.dart.clone(), sdk.runtime.clone(), sdk.snapshot.clone(), sdk.tester.clone(), sdk.icu.clone(),
+        "${sdk.patched}/platform_strong.dill", "${sdk.patched}/vm_outline_strong.dill", "${sdk.root}/bin/cache/flutter.version.json", "${sdk.root}/bin/cache/dart-sdk/version"]
+    for path in files {
+        let resolved = std.sys.Fs.resolve(path)?
+        if !resolved.starts_with("${sdk.root}/") || std.sys.Fs.stat(resolved)?.kind != .File { fail error("SDK artifact is outside the selected SDK") }
+        fingerprint(mut hash, resolved, deadline, 0)?
+    }
+    for file in packages.sources { fingerprint(mut hash, file, deadline, 0)? }
+    std.enc.hex_32(hash.finish())
+}
+
+pub fn empty_bundle(sdk: Sdk, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/bundle")?
+    std.sys.Fs.write("$dir/bundle/AssetManifest.bin", [13, 0])?
+    std.sys.write_text("$dir/bundle/FontManifest.json", "[]")?
+    let fonts = "${sdk.root}/bin/cache/artifacts".replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    std.sys.write_text("$dir/fonts.conf", "<fontconfig><dir>$fonts</dir><cachedir>/var/cache/fontconfig</cachedir></fontconfig>\n")?
+}
+
+pub fn run(sdk: Sdk, root: str, state: str, refresh: bool, verbose: bool) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Net, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let deadline = std.sys.Clock.now() + 25000000000
+    let packages = try { inputs(sdk, root)? } catch { std.json.Bad { .. } => fail error("invalid SDK protocol locations"), _ => ? }
+    let id = identity(sdk, packages, deadline)?
+    let cache = "$state/probes.json"
+    let record = "{\"capabilities\":\"flux-blood-probe-1\",\"identity\":\"$id\"}"
+    if !refresh && (std.sys.Fs.read_text(cache) ?? "") == record {
+        if verbose { std.sys.Stdio.eprintln("flux: Flutter SDK probe cache hit") }
+        return true
+    }
+    std.sys.Fs.make_dir_all("$state/tmp")?
+    let nonce = std.sys.Random.bytes(16) ?? fail error("creating Flutter test workspace")
+    let dir = "$state/tmp/run-${std.enc.hex_str(nonce)}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer std.sys.Fs.remove_tree(dir)?
+    let config = "$dir/package_config.json"
+    std.sys.write_text(config, packages.config)?
+    std.sys.write_text("$dir/bootstrap.dart", flux.worker.probe_source(config))?
+    std.sys.write_text("$dir/probe_marker.dart", "const probeReady = false;\n")?
+    empty_bundle(sdk, dir)?
+    let compiled = flux.frontend.compile(flux.frontend.Job { runtime: sdk.runtime.clone(), snapshot: sdk.snapshot.clone(), patched: sdk.patched.clone(),
+        root: dir.clone(), workspace: dir.clone(), packages: config.clone(), defines: sdk.defines.clone(), probe: true })?
+    let results = flux.worker.run(flux.worker.Spec { root: dir.clone(), tester: sdk.tester.clone(), icu: sdk.icu.clone(), assets: "$dir/bundle",
+        font_config: "$dir/fonts.conf", kernel: compiled.kernel, packages: config, suite: "$dir/bootstrap.dart", app: "flux_sdk_probe",
+        filters: r#"[["^Flux SDK probe"],[]]"#, probe: "Flux SDK probe ABI ${platform()}_${arch()?}" })?
+    if results.passed != 1 || results.failed != 0 || results.skipped != 0 { fail error("probe case did not pass") }
+    if id != identity(sdk, packages, deadline)? { fail error("SDK artifacts changed during the probe") }
+    try { std.sys.Fs.write_atomic(cache, record)? } catch {
+        std.sys.IoError { path, .. } => { if verbose { std.sys.Stdio.eprintln("flux: could not cache Flutter SDK probe: $path") } },
+    }
+    if verbose { std.sys.Stdio.eprintln("flux: Flutter SDK probe succeeded") }
+    false
+}

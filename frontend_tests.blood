@@ -1,0 +1,18 @@
+namespace flux.frontend
+
+test "dependency deltas and output paths with spaces survive frontend framing" {
+    let frame = Frame { deps: Set.new() }
+    let _ = frame.deps.insert("file:///old.dart")
+    for line in ["preamble", "result a", "a", "+file:///new.dart", "-file:///old.dart"] {
+        assert frame.consume(line)?.is_none()
+    }
+    assert frame.consume("a /path with spaces/bootstrap.dill 0")? == .Some("/path with spaces/bootstrap.dill")
+    assert !frame.deps.contains("file:///old.dart") && frame.deps.contains("file:///new.dart")
+}
+
+test "compiler diagnostics are not interpreted as runnable kernels" {
+    let frame = Frame { deps: Set.new() }
+    for line in ["result b", "test/file.dart:1:2: Error: broken", "b"] { let _ = frame.consume(line)? }
+    let result = try frame.consume("b /app/bootstrap.dill 1")
+    assert result.is_err()
+}

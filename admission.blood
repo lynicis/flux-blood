@@ -1,0 +1,185 @@
+namespace flux.admission
+
+struct Node { version: str, deps: Vec<str>, dev: Vec<str> }
+struct Location { uri: str, lib: str }
+
+fn stale() -> flux.Error { flux.Error { message: "Package graph is outdated. Run `flux get` before testing." } }
+
+fn language_version(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { return false }
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return false } }
+        if (std.num.parse_u64(part) ?? std.u64.MAX) > 2147483647 { return false }
+    }
+    true
+}
+
+pub fn local_path(base: str, uri: str) -> str fails { flux.Error } {
+    if uri.contains("?") || uri.contains("#") || uri.starts_with("//") { fail stale() }
+    let path = if uri.starts_with("file://localhost/") { uri[16..uri.len()].clone() }
+        else if uri.starts_with("file:///") { uri[7..uri.len()].clone() }
+        else if uri.starts_with("file://") && std.os.target() != .Windows { fail stale() }
+        else if uri.starts_with("file:/") { uri[5..uri.len()].clone() }
+        else if uri.contains(":") { fail stale() }
+        else { uri.clone() }
+    let decoded = ""
+    std.enc.push_percent_decode(mut decoded, path) ?? fail stale()
+    if decoded.contains("\x00") { fail stale() }
+    if std.os.target() == .Windows {
+        decoded = decoded.replace("\\", "/")
+        if decoded.len() >= 3 && decoded.starts_with("/") && decoded.byte(2) == ':' { decoded = decoded[1..decoded.len()].clone() }
+    }
+    std.path.normalize(std.path.join(base, decoded))
+}
+
+fn location(base: str, uri: str, lib: str) -> str fails { flux.Error } {
+    let dir = local_path(base, uri)?
+    if !lib.is_empty() {
+        let path = local_path(dir, lib)?
+        if path != dir && !path.starts_with("$dir/") { fail stale() }
+    }
+    dir
+}
+
+fn locations(json: str) -> Map<str, Location> fails { std.json.Bad, flux.Error } {
+    let doc = std.json.Cursor.new(json)
+    if doc.field("configVersion")?.as_u64()? != 2 { fail stale() }
+    let rows = doc.field("packages")?
+    let out = Map.new<str, Location>()
+    while rows.next_elem()? is .Some(row) {
+        let name = row.field("name")?.as_str()?
+        if out.contains(name) { fail stale() }
+        if row.get_field("languageVersion")? is .Some(v) {
+            if !language_version(v.as_str()?) { fail stale() }
+        }
+        out.insert(name, Location { uri: row.field("rootUri")?.as_str()?, lib: row.str_or("packageUri", "")? })
+    }
+    out
+}
+
+fn graph(json: str, app: str) -> Map<str, Node> fails { std.json.Bad, flux.Error } {
+    let doc = std.json.Cursor.new(json)
+    if doc.field("configVersion")?.as_u64()? != 1 { fail stale() }
+    let roots: Vec<str> = doc.field("roots")?.decode()?
+    if roots.len() != 1 || roots[0] != app { fail stale() }
+    let rows = doc.field("packages")?
+    let out = Map.new<str, Node>()
+    while rows.next_elem()? is .Some(row) {
+        let fields = row
+        let seen = 0u64
+        while fields.next_field()? is .Some(field) {
+            let bit = if field.key_eq("name") { 1u64 } else if field.key_eq("version") { 2u64 }
+                else if field.key_eq("dependencies") { 4u64 } else if field.key_eq("devDependencies") { 8u64 }
+                else { fail stale() }
+            if (seen & bit) != 0 { fail stale() }
+            seen |= bit
+        }
+        let name = row.field("name")?.as_str()?
+        if out.contains(name) { fail stale() }
+        let dev: Vec<str> = if row.get_field("devDependencies")? is .Some(v) { v.decode()? } else { [] }
+        out.insert(name, Node { version: row.field("version")?.as_str()?, deps: row.field("dependencies")?.decode()?, dev })
+    }
+    out
+}
+
+fn read_manifest(path: str) -> yaml.Doc needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let options = yaml.Options.default()
+    options.allow_duplicate_keys = false
+    yaml.parse_with(std.sys.Fs.read_text(path)?, options) ?? fail stale()
+}
+
+fn scalar(doc: yaml.Doc, key: str) -> str fails { flux.Error } {
+    let root = doc.root_id() ?? fail stale()
+    let .Some(value) = doc.get(root, key) else { return "" }
+    doc.as_str(value) ?? fail stale()
+}
+
+// Only path constraints affect location identity. A map entry with no path still overrides a local source.
+pub fn dependencies(doc: yaml.Doc, section: str, dir: str) -> Map<str, str> fails { flux.Error } {
+    let result = Map.new<str, str>()
+    let root = doc.root_id() ?? fail stale()
+    let .Some(map) = doc.get(root, section) else { return result }
+    if doc.is_null(map) { return result }
+    if doc.kind(map) != .Map { fail stale() }
+    let child = doc.first_child(map)
+    while child is .Some(key) {
+        let name = doc.as_str(key) ?? fail stale()
+        let value = doc.next_child(map, key) ?? fail stale()
+        let path = if doc.get(value, "path") is .Some(id) {
+            std.path.join(dir, doc.as_str(id) ?? fail stale())
+        } else { "" }
+        result.insert(name, path)
+        child = doc.next_child(map, value)
+    }
+    result
+}
+
+fn check_edges(edges: Vec<str>, declared: Map<str, str>, overrides: Map<str, str>, mut pending: Vec<str>, mut expected: Map<str, str>)
+    needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    if edges.len() != declared.len() { fail stale() }
+    let seen = Set.new<str>()
+    for edge in edges {
+        if !seen.insert(edge.clone()) || !declared.contains(edge) { fail stale() }
+        let path = overrides.get(edge) ?? declared.get(edge) ?? fail stale()
+        if !path.is_empty() {
+            let target = std.sys.Fs.resolve(path)?
+            if expected.get_view(edge) is .Some(previous) { if previous != target { fail stale() } }
+            expected.insert(edge.clone(), target)
+        }
+        pending.push(edge.clone())
+    }
+}
+
+fn check(root: str) -> Map<str, str> needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let app = read_manifest("$root/pubspec.yaml")?
+    let name = scalar(app, "name")?
+    let tool = "$root/.dart_tool"
+    let nodes = graph(std.sys.Fs.read_text("$tool/package_graph.json")?, name)?
+    let dirs = locations(std.sys.Fs.read_text("$tool/package_config.json")?)?
+    let overrides = dependencies(app, "dependency_overrides", root)?
+    let external = "$root/pubspec_overrides.yaml"
+    if std.sys.Fs.exists(external)? {
+        let spec = read_manifest(external)?
+        if spec.root_id() is .Some(id) {
+            if spec.get(id, "dependency_overrides") is .Some(section) {
+                if !spec.is_null(section) { overrides = dependencies(spec, "dependency_overrides", root)? }
+            }
+        }
+    }
+    let pending: Vec<str> = [name.clone()]
+    let reached = Map.new<str, str>()
+    let expected = Map.new<str, str>()
+    while !pending.is_empty() {
+        let pkg = pending.pop() ?? fail stale()
+        if reached.contains(pkg) { continue }
+        if pkg.is_empty() { fail stale() }
+        for i in 0..pkg.len() {
+            let b = pkg.byte(i)
+            if b != '_' && !std.text.is_ascii_digit(b) && !std.text.is_ascii_lower(b) { fail stale() }
+        }
+        let .Some(node) = nodes.get_view(pkg) else { fail stale() }
+        let .Some(loc) = dirs.get_view(pkg) else { fail stale() }
+        let dir = std.sys.Fs.resolve(location(tool, loc.uri, loc.lib)?)?
+        if pkg == name {
+            if dir != std.sys.Fs.resolve(root)? { fail stale() }
+            check_edges(node.deps, dependencies(app, "dependencies", root)?, overrides, mut pending, mut expected)?
+            check_edges(node.dev, dependencies(app, "dev_dependencies", root)?, overrides, mut pending, mut expected)?
+        } else {
+            let spec = read_manifest("$dir/pubspec.yaml")?
+            let version = scalar(spec, "version")?
+            if scalar(spec, "name")? != pkg || (!version.is_empty() && version != node.version) { fail stale() }
+            check_edges(node.deps, dependencies(spec, "dependencies", dir)?, overrides, mut pending, mut expected)?
+        }
+        reached.insert(pkg, dir)
+    }
+    for key in expected.keys_view() {
+        if reached.get_view(key) != expected.get_view(key) { fail stale() }
+    }
+    reached
+}
+
+pub fn validate(root: str) -> Map<str, str> needs { std.sys.Fs } fails { flux.Error } {
+    check(root) ?? fail stale()
+}

@@ -1,0 +1,39 @@
+namespace flux
+
+test "Flutter value boundaries protect globals and literal separators" {
+    let opts = parse(["-vvCroot", "test", "--name", "-C", "-j", "--", "--verbose", "--", "-C", "sub"])?
+    assert opts.directory == "root"
+    assert opts.verbose
+    assert opts.args == ["--name", "-C", "-j", "--", "--", "-C", "sub"]
+}
+
+test "script flags are passed through after the first argument" {
+    let opts = parse(["run", "build", "--mode", "release", "-v", "--list"])?
+    assert !opts.verbose
+    assert opts.args == ["build", "--mode", "release", "-v", "--list"]
+    assert parse(["run", "build", "-help", "-v"])?.args == ["build", "-help", "-v"]
+    assert parse(["run", "build", "-Ctarget"])?.args == ["build", "-Ctarget"]
+}
+
+test "directory value named test does not start option forwarding" {
+    let opts = parse(["--directory", "test", "search", "--limit=2", "flutter", "test"])?
+    assert opts.directory == "test"
+    assert opts.args == ["--limit", "2", "flutter", "test"]
+}
+
+test "option-looking operands remain positional in downstream command parsing" {
+    assert parse(["remove", "--", "--dry-run"])?.args == ["--", "--dry-run"]
+    assert parse(["search", "--", "--limit"])?.args == ["--", "--limit"]
+}
+
+test "options and values are checked before touching the project" {
+    assert (try parse(["-C", "a", "-C", "b", "get"])).is_err()
+    assert parse(["-C", "a", "get", "-C", "b"])?.directory == "b"
+    assert (try parse(["--", "clean"])).is_err()
+    assert parse(["-vh"])?.help
+    assert (try parse(["get", "--offline", "--offline"])).is_err()
+    assert (try parse(["get", "--dart-version=3.0"])).is_err()
+    assert (try parse(["add", "--dev"])).is_err()
+    assert (try parse(["init", "--name"])).is_err()
+    assert (try parse(["search", "--limit=-2", "x"])).is_err()
+}

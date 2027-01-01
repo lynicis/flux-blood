@@ -1,0 +1,106 @@
+namespace flux.hooks
+
+fn exit_reason(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => "signal: $number",
+        .Unknown => "unknown status",
+    }
+}
+
+fn run(command: std.sys.Command, workspace: str, deadline: u64, project: str) -> std.sys.Exit
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let out = "$workspace/hooks.stdout"
+    let err = "$workspace/hooks.stderr"
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: out.clone() }, stderr: .File { path: err.clone() }, own_group: true, reset_sigpipe: true }
+    flux.cancel.check()?
+    if std.sys.Clock.now() >= deadline { fail error("timed out preparing Flutter build hooks") }
+    if !project.is_empty() {
+        flux.cancel.project_launch()?
+        flux.evidence.hook(workspace, project)?
+    }
+    let child = std.sys.spawn_io(command, options)?
+    defer std.sys.IoChild.abort(move child)
+    loop {
+        flux.cancel.check()?
+        if std.sys.Clock.now() >= deadline { fail error("timed out waiting for ${command.program}") }
+        if child.wait_within(20000000)? is .Some(status) {
+            flux.cancel.check()?
+            return status
+        }
+    }
+}
+
+fn dart_child(command: std.sys.Command, workspace: str, deadline: u64, project: str, context: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let status = run(command, workspace, deadline, project)?
+    if status != (std.sys.Exit.Code { code: 0 }) {
+        let out = std.text.from_utf8_lossy(std.sys.Fs.read("$workspace/hooks.stdout")?)
+        let err = std.text.from_utf8_lossy(std.sys.Fs.read("$workspace/hooks.stderr")?)
+        fail error("$context: Dart exited with ${exit_reason(status)}\n$out$err")
+    }
+}
+
+fn compile_hook(dart: str, cwd: str, workspace: str, packages: str, source: str, kernel: str, deadline: u64, context: str) -> Set<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let compiler = std.sys.command(dart)
+    compiler.cwd = cwd.clone()
+    compiler.args = ["compile", "kernel", "--packages=$packages", "--output=$kernel", "--depfile=$kernel.d", source.clone()]
+    dart_child(compiler, workspace, deadline, "", context)?
+    if !is_file(kernel) || !is_file("$kernel.d") { fail error("$context: Dart did not produce the hook kernel and depfile") }
+    dep_paths(std.sys.Fs.read_text("$kernel.d")?, cwd)?
+}
+
+fn snapshot(path: str) -> str needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    if std.os.target() != .Windows { return path.clone() }
+    let p = path.replace("\\", "/")
+    let normal = if p.starts_with("//?/UNC/") { "//${p[8..p.len()]}" }
+        else if p.starts_with("//?/") && p.len() >= 7 && p.byte(5) == ':' && p.byte(6) == '/' { p[4..p.len()].clone() }
+        else { return path.clone() }
+    if std.sys.Fs.resolve(normal)? != std.sys.Fs.resolve(path)? { fail error("the Dart snapshot argument resolves to a different file than the original snapshot") }
+    normal
+}
+
+fn execute_hook(dart: str, cwd: str, workspace: str, packages: str, kernel: str, input: str, env: Vec<str>, deadline: u64, project: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let cmd = std.sys.command(dart)
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    cmd.args = ["--packages=$packages", snapshot(kernel)?, "--config=$input"]
+    dart_child(cmd, workspace, deadline, project, "running build hook for $project")?
+}
+
+fn check_probe(paths: Set<str>, source: str) needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let real = std.sys.Fs.resolve(source)?
+    for path in paths.items_view() { if (std.sys.Fs.resolve(path) ?? "") == real { return } }
+    fail error("hook probe depfile did not report its entry")
+}
+
+fn probe_dart(dart: str, workspace: str, dir: str, env: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let source = "$dir/hook_probe.dart"
+    let kernel = "$dir/probe.dill"
+    let packages = "$dir/package_config.json"
+    let result = "$dir/hook-probe-result"
+    std.sys.write_text(source, "import 'dart:io';\nvoid main(List<String> args) => File(args.single.substring('--config='.length)).writeAsStringSync('hooks protocol ok');\n")?
+    std.sys.write_text(packages, r#"{"configVersion":2,"packages":[]}"#)?
+    let deadline = std.sys.Clock.now() + 10000000000
+    let paths = compile_hook(dart, dir, workspace, packages, source, kernel, deadline, "compiling Dart hook probe")?
+    check_probe(paths, source)?
+    execute_hook(dart, dir, workspace, packages, kernel, result, env, deadline, "")?
+    if std.sys.Fs.read_text(result)? != "hooks protocol ok" { fail error("hook probe did not run the compiled entry") }
+}
+
+fn probe(dart: str, workspace: str, cache: str, identity: str, refresh: bool, env: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let success = "$cache/dart-probe-v1"
+    if !refresh && is_file(success) && (std.sys.Fs.read_text(success) ?? "") == identity { return }
+    let dir = "$workspace/hook-probe"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer std.sys.Fs.remove_tree(dir) ?? ()
+    try { probe_dart(dart, workspace, dir, env)? } catch {
+        _ => { flux.cancel.check()?; fail unsupported("SDK does not support the Dart build hook tool protocol") },
+    }
+    flux.cancel.check()?
+    std.sys.Fs.write_atomic(success, std.bytes.of_str(identity))?
+}

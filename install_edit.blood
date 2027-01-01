@@ -1,0 +1,218 @@
+namespace flux.packages
+
+priv fn render_constraint(value: str) -> str {
+    // Pub constraints with comparison operators or whitespace must be strings in YAML.
+    let plain = !value.is_empty() && !value.starts_with("-") && (try std.num.parse_f64(value)).is_err()
+    let lower = std.text.ascii_lower_str(value)
+    match lower {
+        "true" | "false" | "null" | "yes" | "no" | "on" | "off" => { plain = false },
+        _ => { if lower.starts_with("0x") || lower.starts_with("0o") { plain = false } },
+    }
+    let bytes: [u8] = value
+    for c in bytes {
+        if !std.text.is_ascii_alnum(c) && c != 46u8 && c != 95u8 && c != 43u8 && c != 47u8 && c != 94u8 && c != 45u8 { plain = false; break }
+    }
+    if plain { value.clone() } else { "'${value.replace("'", "''")}'" }
+}
+
+priv struct EditLine { start: u64, end: u64, next: u64 }
+
+fn line_at(text: str, start: u64) -> EditLine {
+    let lf = text.find_from("\n", start) ?? text.len()
+    let end = if lf > start && text.byte(lf - 1) == 13u8 { lf - 1 } else { lf }
+    EditLine { start: start, end: end, next: if lf < text.len() { lf + 1 } else { lf } }
+}
+
+fn newline_before(text: str, end: u64) -> str {
+    if end == 0 || text.byte(end - 1) != 10u8 { return "" }
+    if end > 1 && text.byte(end - 2) == 13u8 { return "\r\n" }
+    "\n"
+}
+
+fn indentation(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len() && line.byte(n) == 32u8 { n += 1 }
+    n
+}
+
+fn trivia(line: str) -> bool {
+    let body = std.text.trim_view(line)
+    body.is_empty() || body.starts_with("#")
+}
+
+fn key_end(line: str, name: str) -> Option<u64> {
+    let colon = line.find(":") ?? line.len()
+    if colon == line.len() { return .None }
+    let key = std.text.trim_view(line[0..colon])
+    if key == name { return .Some(colon + 1) }
+    if key.len() != name.len() + 2 { return .None }
+    let quote = key.byte(0)
+    if (quote == 39u8 || quote == 34u8) && key.byte(key.len() - 1) == quote && key[1..(key.len() - 1)] == name {
+        .Some(colon + 1)
+    } else { .None }
+}
+
+fn splice(text: str, from: u64, to: u64, replacement: str) -> str {
+    "${text[0..from]}$replacement${text[to..text.len()]}"
+}
+
+fn quote_start(text: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let prev = text.byte(i - 1)
+    std.text.is_ascii_space(prev) || prev == 58u8 || prev == 44u8 || prev == 123u8 || prev == 91u8
+}
+
+fn quote_advance(text: str, i: u64, quote: u8) -> u64 {
+    let c = text.byte(i)
+    if i + 1 < text.len() && (quote == 34u8 && c == 92u8 || quote == 39u8 && c == quote && text.byte(i + 1) == quote) { i + 2 } else { i + 1 }
+}
+
+fn comment_at(text: str) -> u64 {
+    let i = 0u64
+    let quote = 0u8
+    while i < text.len() {
+        let c = text.byte(i)
+        if quote != 0u8 {
+            let next = quote_advance(text, i, quote)
+            if next == i + 1 && c == quote { quote = 0 }
+            i = next
+            continue
+        }
+        if c == 35u8 && (i == 0 || std.text.is_ascii_space(text.byte(i - 1))) {
+            while i > 0 && std.text.is_ascii_space(text.byte(i - 1)) { i -= 1 }
+            return i
+        }
+        if (c == 34u8 || c == 39u8) && quote_start(text, i) { quote = c }
+        i += 1
+    }
+    text.len()
+}
+
+fn flow_edit(text: str, open: u64, name: str, rendered: Option<str>) -> str fails { flux.Error } {
+    let sentinel = text.len()
+    let i = open + 1
+    let previous = open
+    let first = sentinel
+    let last = open + 1
+    let quote = 0u8
+    let depth = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if quote != 0u8 {
+            let next = quote_advance(text, i, quote)
+            if next == i + 1 && c == quote { quote = 0 }
+            i = next
+            last = i
+            continue
+        }
+        if c == 35u8 && std.text.is_ascii_space(text.byte(i - 1)) {
+            i = text.find_from("\n", i) ?? text.len()
+            continue
+        }
+        if std.text.is_ascii_space(c) { i += 1; continue }
+        if depth == 0 && (c == 44u8 || c == 125u8) {
+            if first != sentinel && key_end(text[first..last], name).is_some() {
+                if rendered is .Some(value) { return splice(text, first, last, "$name: $value") }
+                if c == 44u8 { return splice(text, first, i + 1, text[last..i]) }
+                if previous != open { return splice(text, previous, last, text[(previous + 1)..first]) }
+                return splice(text, first, last, "")
+            }
+            if c == 125u8 {
+                let .Some(value) = rendered else { return text.clone() }
+                if first != sentinel { return splice(text, last, last, ", $name: $value") }
+                let space = if previous == open { "" } else { " " }
+                return splice(text, previous + 1, previous + 1, "$space$name: $value")
+            }
+            previous = i
+            first = sentinel
+            i += 1
+            continue
+        }
+        if (c == 34u8 || c == 39u8) && quote_start(text, i) { quote = c }
+        if c == 123u8 || c == 91u8 { depth += 1 }
+        if c == 125u8 || c == 93u8 { depth -= 1 }
+        if first == sentinel { first = i }
+        i += 1
+        last = i
+    }
+    fail flux.Error { message: "editing pubspec.yaml: unterminated dependency mapping" }
+}
+
+priv fn edit_dependency(text: str, section: str, name: str, rendered: Option<str>) -> str fails { flux.Error } {
+    let first_line = line_at(text, 0)
+    let nl = if first_line.next - first_line.end == 2 { "\r\n" } else { "\n" }
+    let pos = 0u64
+    let last_body = 0u64
+    let header: Option<(EditLine, u64)> = .None
+    while pos < text.len() {
+        let line = line_at(text, pos)
+        let body = text[line.start..line.end]
+        if body == "..." || body.starts_with("... ") { break }
+        if indentation(body) == 0 && !trivia(body) {
+            if key_end(body, section) is .Some(colon) { header = .Some((line, colon)); break }
+        }
+        if !std.text.trim_view(body).is_empty() { last_body = line.end }
+        pos = line.next
+    }
+    let .Some((header_line, colon)) = header else {
+        let .Some(value) = rendered else { return text.clone() }
+        let replacement = "$nl$nl$section:$nl  $name: $value$nl"
+        let tail = if pos < text.len() { text[pos..text.len()] } else { "" }
+        return splice(text, last_body, text.len(), "$replacement$tail")
+    }
+    let body = text[header_line.start..header_line.end]
+    let tail = body[colon..body.len()]
+    let value_start = colon + indentation(tail)
+    if body[value_start..body.len()].starts_with("{") { return flow_edit(text, header_line.start + value_start, name, rendered)? }
+    let header_value = std.text.trim_view(tail[0..comment_at(tail)])
+    let indentation_text = "  "
+    let last_entry = header_line.end
+    let insert_at = header_line.next
+    pos = header_line.next
+    while pos < text.len() {
+        let line = line_at(text, pos)
+        let raw = text[pos..line.end]
+        if trivia(raw) { pos = line.next; continue }
+        let indent = indentation(raw)
+        if indent == 0 { break }
+        if last_entry == header_line.end {
+            if raw[indent..raw.len()].starts_with("{") { return flow_edit(text, pos + indent, name, rendered)? }
+            indentation_text = raw[0..indent].clone()
+        }
+        if indent == indentation_text.len() && key_end(raw[indent..raw.len()], name).is_some() {
+            let stop = line.next
+            let cursor = line.next
+            while cursor < text.len() {
+                let child = line_at(text, cursor)
+                let child_raw = text[child.start..child.end]
+                cursor = child.next
+                if trivia(child_raw) { continue }
+                if indentation(child_raw) <= indent { break }
+                stop = cursor
+            }
+            if rendered is .Some(value) {
+                let comment = raw[comment_at(raw)..raw.len()]
+                return splice(text, pos, stop, "$indentation_text$name: $value$comment${newline_before(text, stop)}")
+            }
+            let start = if stop == text.len() && !text.ends_with("\n") { pos - newline_before(text, pos).len() } else { pos }
+            return splice(text, start, stop, "")
+        }
+        last_entry = line.end
+        insert_at = line.next
+        pos = line.next
+    }
+    let .Some(value) = rendered else { return text.clone() }
+    if header_value == "null" || header_value == "Null" || header_value == "NULL" || header_value == "~" {
+        let header_end = header_line.start + colon + comment_at(tail)
+        let text_without_null = splice(text, header_line.start + colon, header_end, "")
+        return edit_dependency(text_without_null, section, name, rendered)?
+    }
+    if !header_value.is_empty() && !header_value.starts_with("&") {
+        fail flux.Error { message: "editing pubspec.yaml: cannot edit `$section` as a block mapping" }
+    }
+    if insert_at == text.len() && !text.ends_with("\n") {
+        return splice(text, insert_at, insert_at, "$nl$indentation_text$name: $value")
+    }
+    // Keep standalone comments attached to their neighboring section, not the inserted entry.
+    splice(text, insert_at, insert_at, "$indentation_text$name: $value$nl")
+}

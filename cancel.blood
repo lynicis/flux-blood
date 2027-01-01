@@ -1,0 +1,89 @@
+namespace flux.cancel
+
+pub shareable extern service Console {
+    fn install() -> i32 = "flux_interrupt_install"
+    fn interrupted() -> i32 = "flux_interrupted"
+    fn gate(expected: i32, desired: i32) -> i32 = "flux_interrupt_gate"
+    fn restore() = "flux_interrupt_restore"
+    fn join(pid: u32) = "flux_group_join"
+    fn drain(pid: u32, force: i32, exited: i32) -> i32 = "flux_group_drain"
+    fn ipc_open(name: [u8], server: i32) -> i64 = "flux_ipc_open"
+    fn ipc_accept(fd: i64) -> i64 = "flux_ipc_accept"
+    fn ipc_inherit_lock(fd: i32) -> i32 = "flux_ipc_inherit_lock"
+    fn ipc_close(fd: i64, accepted: i32) = "flux_ipc_close"
+    fn ipc_read(fd: i64, mut buf: [u8]) -> i32 = "flux_ipc_read"
+    fn ipc_send(fd: i64, buf: [u8]) -> i32 = "flux_ipc_write"
+}
+
+pub fn install() needs { Console } fails { flux.Error } {
+    if Console.install() == 0 { fail flux.Error { message: "handling Ctrl+C" } }
+}
+
+pub fn restore() needs { Console } { Console.restore() }
+pub fn interrupted() -> bool needs { Console } { Console.interrupted() != 0 }
+
+pub const COMPILER: i32 = 1
+pub const BUNDLE: i32 = 2
+const STARTED: i32 = 4
+const DELEGATED: i32 = 8
+
+fn state() -> i32 needs { Console } { Console.gate(-1, -1) }
+
+pub fn preparation_failed(branch: i32) -> i32 needs { Console } {
+    let current = state()
+    loop {
+        let failed = current & (COMPILER | BUNDLE)
+        if failed != 0 { return failed }
+        let previous = Console.gate(current, current | branch)
+        if current == previous { return branch }
+        current = previous
+    }
+}
+
+pub fn project_launch() needs { Console } fails { flux.Error } {
+    check()?
+    let prior = Console.gate(0, STARTED)
+    if prior != 0 && prior != STARTED { fail flux.Error { message: "project launch cancelled during Flutter preparation" } }
+}
+
+pub fn allow_fallback(reason: str) needs { Console } fails { flux.Error } {
+    if interrupted() { fail flux.Error { message: "interrupted", code: 130 } }
+    let current = state()
+    if (current & (STARTED | DELEGATED)) != 0 || Console.gate(current, DELEGATED) != current {
+        fail flux.Error { message: "$reason; project code has started. Run `flux test --flutter` explicitly in a new invocation" }
+    }
+}
+
+pub fn check() needs { Console } fails { flux.Error } {
+    if interrupted() { fail flux.Error { message: "interrupted", code: 130 } }
+    if (state() & (COMPILER | BUNDLE)) != 0 || std.tasks.scope_cancelled() {
+        fail flux.Error { message: "parallel Flutter preparation was cancelled" }
+    }
+}
+
+pub fn delegate(command: std.sys.Command) -> i32 needs { std.sys.Process, std.sys.Clock, Console } fails { flux.Error, std.sys.IoError } {
+    check()?
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+    let pid = child.pid()
+    Console.join(pid)
+    let stop = 0u64
+    loop {
+        let status = child.try_wait()?
+        if status.is_some() || interrupted() {
+            let now = std.sys.Clock.now()
+            let force = if stop == 0 { stop = now + 1000000000; 0i32 } else if now >= stop { 1i32 } else { -1i32 }
+            let exited = if status.is_some() { 1i32 } else { 0i32 }
+            let drained = Console.drain(pid, force, exited) != 0
+            if drained {
+                if interrupted() { return 130 }
+                return match status {
+                    .Some(.Code { code }) => code.to_i32(),
+                    .Some(.Signal { number }) => 128 + number.to_i32(),
+                    _ => 1,
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}

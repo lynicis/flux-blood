@@ -1,0 +1,979 @@
+namespace flux.bundle
+
+const MATERIAL: str = "fonts/MaterialIcons-Regular.otf"
+const SEPARATOR: str = "\n--------------------------------------------------------------------------------\n"
+const NATIVE_MANIFEST: str = "NativeAssetsManifest.json"
+const EMPTY_NATIVE_MANIFEST: str = r#"{"format-version":[1,0,0],"native-assets":{}}"#
+const HEX_UPPER: str = "0123456789ABCDEF"
+
+fn error(message: str) -> flux.Error { flux.Error { message: message.clone() } }
+fn unsupported(message: str) -> flux.Error { flux.Error { message: message.clone(), code: 7 } }
+
+@derive(Eq, Copy)
+enum Kind { Regular, Font, Shader }
+
+struct FileAsset { path: str, kind: Kind, transformed: bool }
+struct Face { weight: Option<i64>, style: Option<str>, asset: str }
+struct Family { family: str, fonts: Vec<Face> }
+struct Loc { root: str, lib: str, file: bool }
+struct GraphNode { deps: Vec<str>, dev: Vec<str> }
+struct Graph { app: str, edges: Map<str, GraphNode> }
+
+struct Declaration { escaped: str, flavors: Vec<str>, platforms: Vec<str>, transformed: bool }
+struct MainAsset {
+    key: str, path: str, kind: Kind, prefix: u64 = 0,
+    flavors: Vec<str> = [], platforms: Vec<str> = [], transformed: bool = false,
+}
+struct Mains { ordered: Vec<MainAsset>, by_key: Map<str, Vec<u64>> }
+struct Pkg { name: str, base: str, locations: Map<str, Loc>, flavor: str }
+
+struct Inventory {
+    files: Map<str, FileAsset>, variants: Map<str, Vec<str>>, fonts: Vec<Family>, notices: str, material: bool,
+}
+
+enum Output { File { path: str }, Bytes { bytes: Vec<u8> }, Notices { text: str }, Shader { source: str } }
+
+// shortcut: byte ordering differs from Dart UTF-16 only above the BMP; package names cannot reach it.
+fn dart_cmp(left: str, right: str) -> std.Ordering { left.cmp(right) }
+
+fn same_texts(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() { if left[i] != right[i] { return false } }
+    true
+}
+
+fn opt_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind: .NotDir, .. } => .None,
+        _ => ?,
+    }
+}
+
+fn opt_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind: .NotDir, .. } => .None,
+        _ => ?,
+    }
+}
+
+fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        std.sys.IoError { kind: .NotDir, .. } => [],
+        _ => ?,
+    }
+}
+
+fn sorted_entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = list_dir(path)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    entries
+}
+
+// Percent-escaped asset keys are always ASCII, so byte indexing is safe below.
+
+fn is_alpha(byte: u8) -> bool { std.text.is_ascii_alpha(byte) }
+fn is_digit(byte: u8) -> bool { std.text.is_ascii_digit(byte) }
+
+fn unreserved(byte: u8) -> bool { is_alpha(byte) || is_digit(byte) || byte == 45u8 || byte == 46u8 || byte == 95u8 || byte == 126u8 }
+
+fn passthrough(byte: u8) -> bool {
+    unreserved(byte) || byte == 47u8 || byte == 33u8 || byte == 36u8 || byte == 38u8 || byte == 39u8
+        || byte == 40u8 || byte == 41u8 || byte == 42u8 || byte == 43u8 || byte == 44u8 || byte == 59u8
+        || byte == 61u8 || byte == 64u8 || byte == 58u8
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
+    .None
+}
+
+fn hex_upper(value: u8) -> u8 { HEX_UPPER.byte(value.to_u64()) }
+
+fn encode_path(path: str, uri: bool) -> str fails { flux.Error } {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < path.len() {
+        let byte = path.byte(i)
+        if passthrough(byte) {
+            out.push(byte)
+            i += 1
+            continue
+        }
+        if byte == 37u8 && uri && i + 2 < path.len() {
+            let hi = hex_value(path.byte(i + 1))
+            let lo = hex_value(path.byte(i + 2))
+            if hi is .Some(high) && lo is .Some(low) {
+                let value = high * 16u8 + low
+                i += 3
+                if unreserved(value) { out.push(value) } else { out.push(37u8); out.push(hex_upper(value >> 4)); out.push(hex_upper(value & 15u8)) }
+                continue
+            }
+        }
+        out.push(37u8)
+        out.push(hex_upper(byte >> 4))
+        out.push(hex_upper(byte & 15u8))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? fail error("invalid UTF-8 in asset path")
+}
+
+fn decode_path(path: str) -> str fails { flux.Error } {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < path.len() {
+        let byte = path.byte(i)
+        if byte == 37u8 {
+            if i + 2 >= path.len() { fail error("invalid escaped asset path") }
+            let hi = hex_value(path.byte(i + 1)) ?? fail error("invalid escaped asset path")
+            let lo = hex_value(path.byte(i + 2)) ?? fail error("invalid escaped asset path")
+            let value = hi * 16u8 + lo
+            if value == 47u8 { fail error("encoded slash is not a valid asset path segment") }
+            out.push(value)
+            i += 3
+            continue
+        }
+        out.push(byte)
+        i += 1
+    }
+    std.text.from_utf8(out) ?? fail error("invalid UTF-8 in asset path")
+}
+
+fn last_separator(path: str) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        let byte = path.byte(i)
+        if byte == 47u8 || byte == 92u8 { last = .Some(i) }
+    }
+    last
+}
+
+fn scheme_colon(path: str) -> Option<u64> {
+    let end = 0u64
+    let found = false
+    for i in 0..path.len() {
+        let byte = path.byte(i)
+        if byte == 58u8 || byte == 47u8 { end = i; found = true; break }
+    }
+    if !found || path.byte(end) != 58u8 || !is_alpha(path.byte(0)) { return .None }
+    for i in 1..end {
+        let byte = path.byte(i)
+        if !is_alpha(byte) && !is_digit(byte) && byte != 43u8 && byte != 45u8 && byte != 46u8 { return .None }
+    }
+    .Some(end)
+}
+
+fn escape_first_colon(path: str) -> str {
+    match scheme_colon(path) {
+        .Some(end) => "${path[0..end]}%3A${path[end + 1..path.len()]}",
+        .None => path.clone(),
+    }
+}
+
+fn encode_relative(path: str, uri: bool) -> str fails { flux.Error } { escape_first_colon(encode_path(path, uri)?) }
+
+fn escaped_path(path: str, literal: bool) -> str fails { flux.Error } {
+    if path.is_empty() { fail error("empty asset path") }
+    let replaced = if !literal && path.contains("\\") { path.replace("\\", "/") } else { path.clone() }
+    if !literal {
+        if replaced.contains("#") || replaced.contains("?") { fail error("invalid relative asset URI $path") }
+        let first = replaced.split("/").get(0) ?? ""
+        if first.contains(":") { fail error("invalid relative asset URI $path") }
+    }
+    let escaped = encode_relative(replaced, !literal)?
+    let decoded = decode_path(escaped)?
+    if decoded.starts_with("/") || decoded.contains("\x00") { fail error("invalid relative asset path $path") }
+    if std.os.target() == .Windows && decoded.contains("\\") { fail error("invalid relative asset path $path") }
+    let normalized = Vec.new<str>()
+    for component in escaped.split("/") {
+        if component == "." { continue }
+        if component == ".." {
+            let _ = normalized.pop() ?? fail error("asset path escapes its bundle: $path")
+            continue
+        }
+        normalized.push(component.clone())
+    }
+    if normalized.len() == 1 && (normalized.get(0) ?? "") == "" && escaped.ends_with("/") { return "./" }
+    if normalized.is_empty() { fail error("invalid relative asset path $path") }
+    if (normalized.get(0) ?? "").is_empty() { fail error("invalid relative asset path $path") }
+    escape_first_colon(std.text.join(normalized, "/"))
+}
+
+pub fn hook_data_key(package: str, name: str) -> str fails { flux.Error } {
+    let encoded = encode_path(name, true)?
+    if name.contains("?") || name.contains("#") || !flux.hooks.valid_asset_name(decode_path(encoded)?) {
+        fail error("invalid hook data asset name $name")
+    }
+    "packages/$package/$encoded"
+}
+
+fn trailing_digits(text: str) -> Option<u64> {
+    let start = text.len()
+    while start > 0 && is_digit(text.byte(start - 1)) { start -= 1 }
+    if start == text.len() { return .None }
+    .Some(start)
+}
+
+fn parsed(text: str) -> Option<f64> {
+    let value: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+    value
+}
+
+fn scale(directory: str) -> Option<f64> {
+    if !directory.ends_with("x") { return .None }
+    let prefix = directory[0..directory.len() - 1]
+    let dot = prefix.len()
+    let found = false
+    for i in 0..prefix.len() { if prefix.byte(i) == 46u8 { dot = i; found = true } }
+    if found {
+        let integral = prefix[0..dot]
+        let decimal = prefix[dot + 1..prefix.len()]
+        let all_digits = true
+        for i in 0..decimal.len() { if !is_digit(decimal.byte(i)) { all_digits = false; break } }
+        if all_digits {
+            if integral.len() > 0 && trailing_digits(integral) is .Some(start) {
+                return parsed(prefix[start..prefix.len()])
+            }
+        }
+    }
+    match trailing_digits(prefix) { .Some(start) => parsed(prefix[start..prefix.len()]), .None => .None }
+}
+
+// YAML navigation. Doc.as_str returns raw scalar text, so scalars used as
+// strings must reject nulls, booleans and numbers like serde_norway does.
+
+fn text_of(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    let .Some(value) = doc.resolve(node) else { return .None }
+    if doc.is_null(value) || doc.as_bool(value).is_some() || doc.as_f64(value).is_some() { return .None }
+    doc.as_str(value)
+}
+
+fn field_text(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> Option<str> {
+    let .Some(node) = doc.get(parent, key) else { return .None }
+    text_of(doc, node)
+}
+
+fn ysequence(doc: yaml.Doc, node: Option<yaml.NodeId>, field: str) -> Vec<yaml.NodeId> fails { flux.Error } {
+    let .Some(raw) = node else { return [] }
+    let value = doc.resolve(raw) ?? raw
+    if doc.kind(value) != .Seq { fail error("expected a list for $field") }
+    let items = Vec.new<yaml.NodeId>()
+    for index in 0..doc.child_count(value) {
+        let raw_item = doc.at(value, index) ?? continue
+        items.push(doc.resolve(raw_item) ?? raw_item)
+    }
+    items
+}
+
+fn ystrings(doc: yaml.Doc, node: Option<yaml.NodeId>, field: str) -> Vec<str> fails { flux.Error } {
+    let out = Vec.new<str>()
+    for item in ysequence(doc, node, field)? {
+        out.push(text_of(doc, item) ?? fail error("expected a string in $field"))
+    }
+    out
+}
+
+fn declarations(doc: yaml.Doc, section: Option<yaml.NodeId>) -> Vec<Declaration> fails { flux.Error } {
+    let entries = Vec.new<Declaration>()
+    for value in ysequence(doc, section, "assets or shaders")? {
+        let path = ""
+        let literal = false
+        if doc.kind(value) == .Scalar {
+            path = text_of(doc, value) ?? fail error("expected an asset path or map")
+        } else if doc.kind(value) == .Map {
+            if doc.pair_count(value) == 0 { continue }
+            path = field_text(doc, value, "path") ?? fail error("asset map requires a string path")
+            literal = true
+        } else {
+            fail error("expected an asset path or map")
+        }
+        let flavors = ystrings(doc, doc.get(value, "flavors"), "asset flavors")?
+        let platforms = ystrings(doc, doc.get(value, "platforms"), "asset platforms")?
+        for platform in platforms {
+            if !(platform == "android" || platform == "ios" || platform == "linux" || platform == "macos" || platform == "web" || platform == "windows") {
+                fail error("invalid asset platform")
+            }
+        }
+        let transformers = ysequence(doc, doc.get(value, "transformers"), "asset transformers")?
+        for transformer in transformers {
+            let package = field_text(doc, transformer, "package") ?? ""
+            if package.is_empty() { fail error("asset transformer requires a package name") }
+            ystrings(doc, doc.get(transformer, "args"), "transformer arguments")?
+        }
+        flavors.sort()
+        platforms.sort()
+        entries.push(Declaration { escaped: escaped_path(path, literal)?, flavors, platforms, transformed: !transformers.is_empty() })
+    }
+    entries
+}
+
+fn locations(tool: str) -> Map<str, Loc> needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let out = Map.new<str, Loc>()
+    try {
+        let rows = std.json.Cursor.new(std.sys.Fs.read_text("$tool/package_config.json")?).field("packages")?
+        while rows.next_elem()? is .Some(row) {
+            let name = row.field("name")?.as_str()?
+            let raw = row.field("rootUri")?.as_str()?
+            let lib = row.str_or("packageUri", "")?
+            let root: Option<str> = if raw.starts_with("file:") || scheme_colon(raw).is_none() { .Some(flux.admission.local_path(tool, raw)?) } else { .None }
+            match root {
+                .Some(dir) => {
+                    let lib_dir = if lib.is_empty() { dir.clone() } else { flux.admission.local_path(dir, lib)? }
+                    out.insert(name, Loc { root: dir, lib: lib_dir, file: true })
+                },
+                .None => out.insert(name, Loc { root: "", lib: "", file: false }),
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail error("invalid package configuration"),
+        _ => ?,
+    }
+    out
+}
+
+fn read_graph(tool: str) -> Graph needs { std.sys.Fs } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    try {
+        let doc = std.json.Cursor.new(std.sys.Fs.read_text("$tool/package_graph.json")?)
+        let roots: Vec<str> = doc.field("roots")?.decode()?
+        let app = roots.get(0) ?? fail error("missing project package")
+        let rows = doc.field("packages")?
+        let edges = Map.new<str, GraphNode>()
+        while rows.next_elem()? is .Some(row) {
+            let name = row.field("name")?.as_str()?
+            let deps: Vec<str> = row.field("dependencies")?.decode()?
+            let dev: Vec<str> = if row.get_field("devDependencies")? is .Some(node) { node.decode()? } else { [] }
+            edges.insert(name, GraphNode { deps, dev })
+        }
+        Graph { app, edges }
+    } catch {
+        std.json.Bad { .. } => fail error("invalid package graph"),
+        _ => ?,
+    }
+}
+
+fn resolve(pkg: Pkg, key: str, directory: bool) -> (str, str, u64) needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let relative = decode_path(key)?
+    if !(directory && relative == "./") {
+        if relative.starts_with("/") { fail error("invalid relative asset path $key") }
+        for part in relative.split("/") {
+            if part == "." || part == ".." { fail error("invalid relative asset path $key") }
+            if std.os.target() == .Windows && part.len() == 2 && part.byte(1) == 58u8 && is_alpha(part.byte(0)) {
+                fail error("invalid relative asset path $key")
+            }
+        }
+    }
+    let local = std.path.join(pkg.base, relative)
+    if key.starts_with("packages/") {
+        let tail = key["packages/".len()..key.len()]
+        let slash = tail.find("/") ?? tail.len()
+        if slash < tail.len() {
+            let name = tail[0..slash]
+            let subpath = tail[slash + 1..tail.len()].clone()
+            let usable = match opt_stat_local(local, directory)? { .Some(true) => true, _ => false }
+            if !usable {
+                if pkg.locations.get_view(name) is .Some(loc) && loc.file {
+                    let prefix = key.len() - subpath.len()
+                    // A colon belongs to the filename, not a new scheme.
+                    let sub = if (subpath.split("/").get(0) ?? "").contains(":") { "./$subpath" } else { subpath.clone() }
+                    let path = std.path.normalize(std.path.join(loc.lib, decode_path(sub)?))
+                    return (path, key.clone(), prefix)
+                }
+            }
+        }
+    }
+    let stripped = if relative.starts_with("./") { relative["./".len()..relative.len()].clone() } else { relative.clone() }
+    let full = if pkg.name.is_empty() { key.clone() } else { "packages/${pkg.name}/${encode_path(stripped, false)?}" }
+    (local, full, 0)
+}
+
+fn opt_stat_local(path: str, directory: bool) -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match opt_stat(path)? { .Some(info) => .Some(info.kind == if directory { .Dir } else { .File }), .None => .None }
+}
+
+fn filesystem_key(main: MainAsset) -> str fails { flux.Error } {
+    let relative = main.key[main.prefix..main.key.len()]
+    if !relative.contains("%") && scheme_colon(relative).is_none() { return main.key.clone() }
+    let canonical = encode_relative(decode_path(relative)?, false)?
+    // Flutter can only attach the package prefix if its normalized relative URI
+    // occurs verbatim in the declared key; otherwise it emits the variant unprefixed.
+    if main.prefix != 0 && canonical == relative { main.key.clone() } else { canonical }
+}
+
+fn Mains.discover(pkg: Pkg, decls: Vec<(Declaration, Kind)>) -> Mains
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let mains = Mains { ordered: Vec.new<MainAsset>(), by_key: Map.new<str, Vec<u64>>() }
+    for pair in decls {
+        flux.cancel.check()?
+        let decl = pair.0
+        let kind = pair.1
+        let directory = match kind { .Regular => decl.escaped.ends_with("/"), _ => false }
+        let (path, key, prefix) = resolve(pkg, decl.escaped, directory)?
+        if directory {
+            let stripped = if key.starts_with("./") { key["./".len()..key.len()].clone() } else { key.clone() }
+            let base = decode_path(stripped)?
+            for entry in sorted_entries(path)? {
+                flux.cancel.check()?
+                if opt_stat("${path}/${entry.name}")? is .Some(info) && info.kind == .File {
+                    let item_key = encode_relative("$base${entry.name}", false)?
+                    mains.insert(MainAsset {
+                        key: item_key, path: "${path}/${entry.name}", kind, prefix,
+                        flavors: decl.flavors.clone(), platforms: decl.platforms.clone(), transformed: decl.transformed,
+                    }, true)?
+                }
+            }
+        } else {
+            mains.insert(MainAsset {
+                key, path, kind, prefix,
+                flavors: decl.flavors.clone(), platforms: decl.platforms.clone(), transformed: decl.transformed,
+            }, true)?
+        }
+    }
+    mains
+}
+
+fn Mains.insert(mut mains: Mains, move main: MainAsset, check_flavor: bool) fails { flux.Error } {
+    if !mains.by_key.contains(main.key.clone()) { mains.by_key.insert(main.key.clone(), Vec.new<u64>()) }
+    let indices = mains.by_key.get(main.key.clone()) ?? Vec.new<u64>()
+    for index in indices {
+        let entry = mains.ordered.get_view(index) ?? continue
+        if !same_texts(entry.flavors, main.flavors) {
+            if check_flavor { fail error("multiple declarations include asset ${main.key} with different flavors") }
+            continue
+        }
+        if same_texts(entry.platforms, main.platforms) && entry.path == main.path && entry.kind == main.kind {
+            mains.ordered[index].transformed = main.transformed
+            return
+        }
+    }
+    indices.push(mains.ordered.len())
+    mains.by_key.insert(main.key.clone(), indices)
+    mains.ordered.push(move main)
+}
+
+fn Inventory.add_entry(mut inv: Inventory, key: str, path: str, move kind: Kind, transformed: bool) {
+    let replace = true
+    match inv.files.get_view(key) { .Some(old) if old.transformed == transformed => replace = false, _ => () }
+    if replace { inv.files.insert(key.clone(), FileAsset { path: path.clone(), kind, transformed }) }
+}
+
+fn Inventory.add_fonts(mut inv: Inventory, doc: yaml.Doc, flutter: yaml.NodeId, pkg: Pkg, mut mains: Mains)
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let families = ysequence(doc, doc.get(flutter, "fonts"), "font families")?
+    for family in families {
+        if doc.kind(family) != .Map { fail error("expected a font family map") }
+        let cursor = doc.first_child(family)
+        while cursor is .Some(key_node) {
+            let key = doc.as_str(key_node) ?? fail error("expected a font family key")
+            if key != "family" && key != "fonts" { fail error("unexpected font family key $key") }
+            let value = doc.next_child(family, key_node) ?? break
+            cursor = doc.next_child(family, value)
+        }
+        let name: Option<str> = match doc.get(family, "family") {
+            .Some(node) => if doc.is_null(node) { .None } else { .Some(text_of(doc, node) ?? fail error("font family must be a string")) },
+            .None => .None,
+        }
+        let faces = Vec.new<Face>()
+        for face in ysequence(doc, doc.get(family, "fonts"), "font faces")? {
+            if doc.kind(face) != .Map { fail error("expected a font face map") }
+            let asset = ""
+            let weight: Option<i64> = .None
+            let style: Option<str> = .None
+            let cursor = doc.first_child(face)
+            while cursor is .Some(key_node) {
+                let key = doc.as_str(key_node) ?? fail error("expected a font face key")
+                let value = doc.next_child(face, key_node) ?? break
+                match key {
+                    "asset" => asset = text_of(doc, value) ?? fail error("font asset must be a string"),
+                    "weight" => match doc.as_i64(value) {
+                        .Some(found) if found >= 100 && found <= 900 && found % 100 == 0 => weight = .Some(found),
+                        _ => fail error("invalid font weight"),
+                    },
+                    "style" => {
+                        let text = text_of(doc, value) ?? fail error("invalid font style")
+                        if text != "italic" && text != "normal" { fail error("invalid font style") }
+                        style = .Some(text)
+                    },
+                    _ => fail error("unexpected font face key $key"),
+                }
+                cursor = doc.next_child(face, value)
+            }
+            if !asset.is_empty() && name is .Some(_) {
+                let (path, key, prefix) = resolve(pkg, escaped_path(asset, false)?, false)?
+                faces.push(Face { weight, style, asset: key.clone() })
+                mains.insert(MainAsset {
+                    key, path, kind: .Font, prefix, flavors: [], platforms: [], transformed: false,
+                }, false)?
+            }
+        }
+        if name is .Some(found) && !faces.is_empty() {
+            let family_name = if pkg.name.is_empty() { found.clone() } else { "packages/${pkg.name}/$found" }
+            inv.fonts.push(Family { family: family_name, fonts: faces })
+        }
+    }
+}
+
+fn Inventory.add_assets(mut inv: Inventory, pkg: Pkg, mains: Vec<MainAsset>)
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let variant_dirs = Map.new<str, Vec<(str, str)>>()
+    for main in mains {
+        flux.cancel.check()?
+        if !main.flavors.is_empty() && !(pkg.flavor != "" && main.flavors.contains(pkg.flavor)) { continue }
+        if main.kind == .Font {
+            if !(opt_stat(main.path)? is .Some(info) && info.kind == .File) {
+                fail error("missing font asset ${main.path}")
+            }
+            inv.add_entry(main.key.clone(), main.path, .Font, false)
+            let singleton = Vec.new<str>()
+            singleton.push(main.key.clone())
+            inv.variants.insert(main.key.clone(), singleton)
+            continue
+        }
+        let keys = Vec.new<str>()
+        // Flutter enumerates the base with the variants, using the filesystem URI spelling.
+        let filesystem = filesystem_key(main)?
+        if opt_stat(main.path)? is .Some(info) && info.kind == .File {
+            inv.add_entry(main.key.clone(), main.path.clone(), main.kind, main.transformed)
+            keys.push(main.key.clone())
+            if filesystem != main.key {
+                inv.add_entry(filesystem.clone(), main.path.clone(), main.kind, main.transformed)
+                keys.push(filesystem.clone())
+            }
+        }
+        let parent = std.path.parent(main.path) ?? fail error("asset has no parent directory")
+        let split = last_separator(main.path) ?? fail error("asset has no filename")
+        let filename = main.path[split + 1..main.path.len()].clone()
+        if !variant_dirs.contains(parent.clone()) {
+            let dirs = Vec.new<(str, str)>()
+            for entry in sorted_entries(parent)? {
+                if scale(entry.name).is_some() && opt_stat("${parent}/${entry.name}")? is .Some(info) && info.kind == .Dir {
+                    dirs.push((encode_path(entry.name, false)?, "${parent}/${entry.name}"))
+                }
+            }
+            variant_dirs.insert(parent.clone(), dirs)
+        }
+        let .Some(dirs) = variant_dirs.get_view(parent) else { continue }
+        let split = last_separator(filesystem)
+        let (dir_prefix, name) = match split {
+            .Some(at) => (filesystem[0..at + 1].clone(), filesystem[at + 1..filesystem.len()].clone()),
+            .None => ("", filesystem.clone()),
+        }
+        // The variant directory makes a scheme-like filename safe without escaping its colon.
+        let colon: Option<u64> = try { .Some(name.find("%3A")?) } catch { std.NotFound { .. } => .None }
+        for pair in dirs {
+            let variant = std.path.join(pair.1, filename)
+            if opt_stat(variant)? is .Some(info) && info.kind == .File {
+                let key = match colon {
+                    .Some(at) => "$dir_prefix${pair.0}/${name[0..at]}:${name[at + 3..name.len()]}",
+                    .None => "$dir_prefix${pair.0}/$name",
+                }
+                inv.add_entry(key.clone(), variant, main.kind, main.transformed)
+                keys.push(key)
+            }
+        }
+        if keys.is_empty() { fail error("no file or variants found for asset ${main.path}") }
+        inv.variants.insert(main.key.clone(), keys)
+    }
+}
+
+fn Inventory.add_package(mut inv: Inventory, doc: yaml.Doc, flutter: yaml.NodeId, pkg: Pkg)
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError } {
+    let declared = declarations(doc, doc.get(flutter, "assets"))?
+    let shaders = declarations(doc, doc.get(flutter, "shaders"))?
+    for shader in shaders {
+        for asset in declared {
+            if asset.escaped == shader.escaped || (asset.escaped.ends_with("/") && shader.escaped.starts_with(asset.escaped)) {
+                fail error("shader ${shader.escaped} is also declared as an asset")
+            }
+        }
+    }
+    let pairs = Vec.new<(Declaration, Kind)>()
+    for asset in declared { pairs.push((asset.clone(), .Regular)) }
+    for shader in shaders { pairs.push((shader.clone(), .Shader)) }
+    let mains = Mains.discover(pkg, pairs)?
+    match doc.get(flutter, "uses-material-design") {
+        .Some(node) => if !doc.is_null(node) {
+            match doc.as_bool(node) {
+                .Some(value) => if value && pkg.name.is_empty() {
+                    inv.material = true
+                    let face = Face { weight: .None, style: .None, asset: MATERIAL }
+                    let faces = Vec.new<Face>()
+                    faces.push(face)
+                    inv.fonts.push(Family { family: "MaterialIcons", fonts: faces })
+                },
+                .None => fail error("uses-material-design must be a boolean"),
+            }
+        },
+        .None => (),
+    }
+    inv.add_fonts(doc, flutter, pkg, mut mains)?
+    if pkg.name.is_empty() {
+        let components = Vec.new<(str, Mains)>()
+        for component in ysequence(doc, doc.get(flutter, "deferred-components"), "deferred-components")? {
+            let name = field_text(doc, component, "name") ?? fail error("deferred component requires a name")
+            let assets = Mains.discover(pkg, declaration_pairs(declarations(doc, doc.get(component, "assets"))?))?
+            let replaced = false
+            for row in mut components {
+                if row.0 == name { row.1 = assets.clone(); replaced = true; break }
+            }
+            if !replaced { components.push((name.clone(), assets)) }
+        }
+        // Flutter replaces matching ordinary entries in place; new entries follow fonts.
+        for row in move components {
+            for main in move row.1.ordered { mains.insert(move main, false)? }
+        }
+    }
+    inv.add_assets(pkg, mains.ordered)?
+}
+
+fn declaration_pairs(decls: Vec<Declaration>) -> Vec<(Declaration, Kind)> {
+    let pairs = Vec.new<(Declaration, Kind)>()
+    for decl in decls { pairs.push((decl.clone(), .Regular)) }
+    pairs
+}
+
+fn intern_name(move names: Vec<str>, move ids: Map<str, u64>, name: str) -> (Vec<str>, Map<str, u64>, u64) {
+    match ids.get_view(name) {
+        .Some(index) => (names, ids, index + 0u64),
+        .None => {
+            let index = names.len()
+            let stored = name.clone()
+            names.push(stored)
+            ids.insert(name.clone(), index)
+            (names, ids, index)
+        },
+    }
+}
+
+fn notices(locs: Map<str, Loc>, extra: Vec<str>) -> str
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let bodies = Vec.new<str>()
+    let names = Vec.new<Vec<u64>>()
+    let index = Map.new<str, u64>()
+    let name_pool = Vec.new<str>()
+    let name_ids = Map.new<str, u64>()
+    for name in locs.keys_view() {
+        flux.cancel.check()?
+        let .Some(loc) = locs.get_view(name) else { continue }
+        if !loc.file { continue }
+        let preferred = std.path.normalize(std.path.join(loc.lib, "../NOTICES"))
+        let file = if opt_stat(preferred.clone())? is .Some(info) && info.kind == .File {
+            preferred
+        } else {
+            let alternative = std.path.normalize(std.path.join(loc.lib, "../LICENSE"))
+            if !(opt_stat(alternative.clone())? is .Some(info) && info.kind == .File) { continue }
+            alternative
+        }
+        let text = std.sys.Fs.read_text(file)?
+        let text = if text.starts_with("﻿") { text[3..text.len()].clone() } else { text }
+        let (next_pool, next_ids, name_id) = intern_name(move name_pool, move name_ids, name)
+        name_pool = next_pool
+        name_ids = next_ids
+        let multipart = text.contains(SEPARATOR)
+        for part in text.split(SEPARATOR) {
+            if multipart {
+                let at: Option<u64> = try { .Some(part.find("\n\n")?) } catch { std.NotFound { .. } => .None }
+                let .Some(at) = at else { continue }
+                let body = part[at + 2..part.len()]
+                let listed = part[0..at].clone()
+                let slot = index.get_view(body)
+                if slot is .Some(found) {
+                    let bucket = names.get(found) ?? Vec.new<u64>()
+                    for entry in listed.split("\n") {
+                        let (next_pool, next_ids, entry_id) = intern_name(move name_pool, move name_ids, entry)
+                        name_pool = next_pool
+                        name_ids = next_ids
+                        if !bucket.contains(entry_id) { bucket.push(entry_id) }
+                    }
+                    names[found] = bucket
+                } else {
+                    index.insert(body.clone(), bodies.len())
+                    let bucket = Vec.new<u64>()
+                    for entry in listed.split("\n") {
+                        let (next_pool, next_ids, entry_id) = intern_name(move name_pool, move name_ids, entry)
+                        name_pool = next_pool
+                        name_ids = next_ids
+                        bucket.push(entry_id)
+                    }
+                    bodies.push(body.clone())
+                    names.push(bucket)
+                }
+            } else {
+                let slot = index.get_view(part)
+                if slot is .Some(found) {
+                    let bucket = names.get(found) ?? Vec.new<u64>()
+                    if !bucket.contains(name_id) { bucket.push(name_id) }
+                    names[found] = bucket
+                } else {
+                    index.insert(part.clone(), bodies.len())
+                    let bucket = Vec.new<u64>()
+                    bucket.push(name_id)
+                    bodies.push(part.clone())
+                    names.push(bucket)
+                }
+            }
+        }
+    }
+    let blocks = Vec.new<str>()
+    for i in 0..bodies.len() {
+        let ids = names.get(i) ?? Vec.new<u64>()
+        let bucket = Vec.new<str>()
+        for id in ids { bucket.push((name_pool.get(id) ?? "").clone()) }
+        bucket.sort_by { a, b => dart_cmp(a, b) }
+        blocks.push("${std.text.join(bucket, "\n")}\n\n${bodies[i]}")
+    }
+    blocks.sort_by { a, b => dart_cmp(a, b) }
+    for license in extra {
+        flux.cancel.check()?
+        let text = std.sys.Fs.read_text(license)?
+        let trimmed = if text.starts_with("﻿") { text[3..text.len()].clone() } else { text.clone() }
+        blocks.push(trimmed)
+    }
+    std.text.join(blocks, SEPARATOR)
+}
+
+fn discover(root: str, sdk_root: str, closure: Map<str, str>, flavor: str) -> Inventory
+    needs { std.sys.Fs, flux.cancel.Console } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let tool = "${root}/.dart_tool"
+    let locs = locations(tool)?
+    let graph = read_graph(tool)?
+    let inv = Inventory { files: Map.new<str, FileAsset>(), variants: Map.new<str, Vec<str>>(), fonts: Vec.new<Family>(), notices: "", material: false }
+    let extra = Vec.new<str>()
+    let pending: Vec<str> = [graph.app.clone()]
+    let seen = Set.new<str>()
+    while !pending.is_empty() {
+        flux.cancel.check()?
+        let pkg = pending.pop() ?? break
+        if !seen.insert(pkg.clone()) { continue }
+        let node = graph.edges.get(pkg) ?? fail error("missing package graph entry")
+        for dep in node.deps { pending.push(dep.clone()) }
+        let primary = pkg == graph.app
+        if primary { for dep in node.dev { pending.push(dep.clone()) } }
+        let loc = locs.get(pkg) ?? fail error("missing package location")
+        if !loc.file { fail error("missing package location") }
+        let validated = closure.get(pkg) ?? fail error("package graph changed during preparation")
+        if std.sys.Fs.resolve(loc.root)? != validated { fail error("package ${pkg} changed location during preparation") }
+        let spec = if primary { "${root}/pubspec.yaml" } else { std.path.normalize(std.path.join(loc.lib, "../pubspec.yaml")) }
+        let options = yaml.Options.default()
+        options.allow_duplicate_keys = false
+        let doc = try { yaml.parse_with(std.sys.Fs.read_text(spec)?, options)? } catch {
+            yaml.Error { line, col, msg, .. } => fail error("parsing $spec: $msg at line $line column $col"),
+            _ => ?,
+        }
+        let flutter = doc.root_id() ?? fail error("parsing $spec: pubspec has no root")
+        let flutter = doc.get(flutter, "flutter")
+        if flutter is .Some(section) && !doc.is_null(section) {
+            if doc.kind(section) != .Map { fail error("expected a flutter map") }
+            let ctx = Pkg {
+                name: if primary { "" } else { pkg.clone() },
+                base: std.path.parent(spec) ?? fail error("pubspec has no parent directory"),
+                locations: locs.clone(), flavor: flavor.clone(),
+            }
+            inv.add_package(doc, section, ctx)?
+            for license in ystrings(doc, doc.get(section, "licenses"), "licenses")? {
+                let declared = std.path.normalize(std.path.join(loc.root, decode_path(license)?))
+                if !primary {
+                    let resolved = std.sys.Fs.resolve(declared.clone())?
+                    if resolved != validated && !resolved.starts_with("$validated/") {
+                        fail error("license $license escapes package ${pkg}")
+                    }
+                }
+                extra.push(declared)
+            }
+        }
+    }
+    if seen.len() != closure.len() { fail error("package graph changed during preparation") }
+    inv.notices = notices(locs, extra)?
+    // The generated manifests replace pubspec file entries before transformations.
+    for key in ["AssetManifest.bin", "FontManifest.json", "NOTICES.Z"] { let _ = inv.files.remove(key) }
+    let keys = Vec.new<str>()
+    for key in inv.files.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        let .Some(entry) = inv.files.get_view(key) else { continue }
+        if entry.transformed {
+            match entry.kind { .Font => (), _ => fail unsupported("effective asset transformers require Flutter") }
+        }
+    }
+    // The physical outputs, not merely declarations, decide if a transformer would run.
+    for pair in [("material/shaders", "ink_sparkle.frag"), ("widgets/shaders", "stretch_effect.frag")] {
+        let key = "shaders/${pair.1}"
+        let directory = "${sdk_root}/packages/flutter/lib/src/${pair.0}"
+        if !inv.files.contains(key) && opt_stat(directory)? is .Some(info) && info.kind == .Dir {
+            inv.add_entry(key, "$directory/${pair.1}", .Shader, false)
+        }
+    }
+    if inv.material && !inv.files.contains(MATERIAL) {
+        let font = "${sdk_root}/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf"
+        match opt_stat(font)? {
+            .Some(info) if info.kind == .File => inv.add_entry(MATERIAL, font, .Font, false),
+            _ => fail unsupported("SDK Material Icons font is unavailable"),
+        }
+    }
+    inv
+}
+
+fn font_config_text(sdk_root: str) -> str {
+    let dir = "${sdk_root}/bin/cache/artifacts".replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    "<fontconfig><dir>$dir</dir><cachedir>/var/cache/fontconfig</cachedir></fontconfig>\n"
+}
+
+fn face_json(face: Face) -> str {
+    let out = "{"
+    if face.weight is .Some(weight) { out.push("\"weight\":$weight,") }
+    if face.style is .Some(style) { out.push("\"style\":${std.json.encode(style)},") }
+    out.push("\"asset\":${std.json.encode(face.asset)}")
+    out.push("}")
+    out
+}
+
+fn font_manifest(fonts: Vec<Family>) -> str {
+    if fonts.is_empty() { return "[]" }
+    let parts = Vec.new<str>()
+    for family in fonts {
+        let faces = Vec.new<str>()
+        for face in family.fonts { faces.push(face_json(face)) }
+        parts.push("{\"family\":${std.json.encode(family.family)},\"fonts\":[${std.text.join(faces, ",")}]}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn size(mut out: Vec<u8>, len: u64) {
+    if len <= 253 { out.push(len.to_u8()); return }
+    if len <= 65535 {
+        out.push(254u8)
+        out.push((len & 255u64).to_u8())
+        out.push(((len >> 8) & 255u64).to_u8())
+        return
+    }
+    out.push(255u8)
+    // shortcut: native-endian words are little-endian on every release target.
+    for i in 0..4 { out.push(((len >> (i * 8)) & 255u64).to_u8()) }
+}
+
+fn string(mut out: Vec<u8>, text: str) fails { flux.Error } {
+    out.push(7u8)
+    size(mut out, text.len())
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+fn variant_dpr(variant: str) -> Option<f64> fails { flux.Error } {
+    // Flutter reparses the decoded key as a URI to calculate DPR.
+    let end = variant.len()
+    for i in 0..variant.len() {
+        let byte = variant.byte(i)
+        if byte == 35u8 || byte == 63u8 { end = i; break }
+    }
+    let uri_path = variant[0..end]
+    // The directory is the segment before the last slash (rsplit('/').nth(1)).
+    let last: Option<u64> = .None
+    for i in 0..uri_path.len() { if uri_path.byte(i) == 47u8 { last = .Some(i) } }
+    let last = last ?? return .None
+    let start = 0u64
+    for i in 0..last { if uri_path.byte(i) == 47u8 { start = i + 1 } }
+    let dir = uri_path[start..last]
+    scale(decode_path(encode_path(dir, true)?)?)
+}
+
+fn encode_manifest(variants: Map<str, Vec<str>>) -> Vec<u8> fails { flux.Error } {
+    // Escaped paths are ASCII, so sorting matches Dart code-unit order.
+    let keys = Vec.new<str>()
+    for key in variants.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    let decoded = Vec.new<(str, Vec<str>)>()
+    let index = Map.new<str, u64>()
+    for key in keys {
+        let plain = decode_path(key)?
+        match index.get_view(plain) {
+            .Some(slot) => { decoded[slot].1 = variants.get(key) ?? Vec.new<str>() },
+            .None => {
+                index.insert(plain.clone(), decoded.len())
+                decoded.push((plain, variants.get(key) ?? Vec.new<str>()))
+            },
+        }
+    }
+    let out = Vec.new<u8>()
+    out.push(13u8)
+    size(mut out, decoded.len())
+    for row in move decoded {
+        string(mut out, row.0)?
+        out.push(12u8)
+        size(mut out, row.1.len())
+        for variant in row.1 {
+            let plain = decode_path(variant)?
+            let dpr = variant_dpr(plain)?
+            out.push(13u8)
+            out.push(if dpr.is_some() { 2u8 } else { 1u8 })
+            string(mut out, "asset")?
+            string(mut out, plain)?
+            if dpr is .Some(value) {
+                string(mut out, "dpr")?
+                out.push(6u8)
+                while out.len() % 8 != 0 { out.push(0u8) }
+                // shortcut: native f64 words are little-endian on every release target.
+                let bits = value.to_bits()
+                for i in 0..8 { out.push(((bits >> (i * 8)) & 255u64).to_u8()) }
+            }
+        }
+    }
+    out
+}
+
+fn outputs(files: Map<str, FileAsset>, variants: Map<str, Vec<str>>, fonts: Vec<Family>, notices: str, sdk_root: str, native: str) -> Map<str, Output>
+    fails { flux.Error } {
+    let out = Map.new<str, Output>()
+    for key in files.keys_view() {
+        let .Some(entry) = files.get_view(key) else { continue }
+        match entry.kind {
+            .Shader => out.insert("bundle/$key", .Shader { source: entry.path.clone() }),
+            _ => out.insert("bundle/$key", .File { path: entry.path.clone() }),
+        }
+    }
+    out.insert("bundle/AssetManifest.bin", .Bytes { bytes: encode_manifest(variants)? })
+    out.insert("bundle/FontManifest.json", .Bytes { bytes: std.bytes.of_str(font_manifest(fonts)) })
+    out.insert("bundle/NOTICES.Z", .Notices { text: notices.clone() })
+    if native.is_empty() {
+        out.insert("bundle/$NATIVE_MANIFEST", .Bytes { bytes: std.bytes.of_str(EMPTY_NATIVE_MANIFEST) })
+    } else {
+        out.insert("bundle/$NATIVE_MANIFEST", .File { path: "$native/$NATIVE_MANIFEST" })
+    }
+    out.insert("fonts.conf", .Bytes { bytes: std.bytes.of_str(font_config_text(sdk_root)) })
+    out
+}
+
+// Enumerates the hooks staging tree: data assets at their final bundle keys,
+// plus the native manifest at the staging root. Returns the staging root path
+// when a manifest is present; the caller treats a missing manifest as a
+// staging protocol violation.
+fn walk_stage(base: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let entries = sorted_entries(if rel.is_empty() { base.clone() } else { "$base/$rel" })?
+    for entry in entries {
+        let child = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        match entry.kind {
+            .Dir => walk_stage(base, child, mut out)?,
+            .File => out.push(child),
+            _ => fail error("unexpected entry in hooks staging: $child"),
+        }
+    }
+}
+
+fn stage_hooks(mut inv: Inventory, stage: str) -> str needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let staged = Vec.new<str>()
+    walk_stage(stage, "", mut staged)?
+    let manifest = ""
+    for rel in staged {
+        if rel == NATIVE_MANIFEST { manifest = "$stage/$rel"; continue }
+        let key = rel.clone()
+        if inv.files.contains(key) || inv.variants.contains(key) {
+            fail error("hook data asset $key conflicts with a pubspec asset")
+        }
+        inv.add_entry(key, "$stage/$rel", .Regular, false)
+        let singleton = Vec.new<str>()
+        singleton.push(key.clone())
+        inv.variants.insert(key, singleton)
+    }
+    if manifest.is_empty() { fail error("hooks staging is missing $NATIVE_MANIFEST") }
+    stage.clone()
+}

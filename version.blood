@@ -1,0 +1,575 @@
+namespace flux.version
+
+// Semantic versions and pub-style version constraints, ported from
+// src/version.rs; the sdk environment interpretation comes from src/sdk.rs.
+
+priv struct SemId {
+    num: u64 = 0
+    text: str = ""
+    is_num: bool = true
+}
+
+priv struct SemVer {
+    major: u64
+    minor: u64
+    patch: u64
+    pre: Vec<SemId> = []
+    build: Vec<SemId> = []
+}
+
+@derive(Copy)
+priv enum SemOp { Eq, Gt, Gte, Lt, Lte }
+
+priv struct SemComp {
+    op: SemOp
+    bound: SemVer
+}
+
+priv struct SemConstraint {
+    alternatives: Vec<Vec<SemComp>> = []
+}
+
+priv struct SemEdge {
+    v: SemVer
+    inc: bool
+}
+
+priv struct SemBounds {
+    lower: Option<SemEdge> = .None
+    upper: Option<SemEdge> = .None
+}
+
+pub fn compare(a: str, b: str) -> i32 fails { flux.Error } {
+    return ver_cmp(parse_version(a)?, parse_version(b)?)
+}
+
+pub fn valid(version: str) -> bool {
+    return invalid_reason(version) == ""
+}
+
+// Hosted releases become both URL components and directory names.
+pub fn valid_hosted(version: str) -> bool {
+    for i in 0..version.len() {
+        let c = version.byte(i)
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != '.' && c != '-' && c != '+' { return false }
+    }
+    valid(version)
+}
+
+pub fn invalid_reason(version: str) -> str {
+    let msg = try { parse_version(version)?; "" } catch { flux.Error { message, .. } => message }
+    return msg
+}
+
+pub fn matches(constraint: str, version: str) -> bool fails { flux.Error } {
+    return constraint_allows(parse_constraint(constraint)?, parse_version(version)?)
+}
+
+// Pub's reading of `environment.sdk`: an absent constraint means the
+// historical `<2.0.0` default, an explicit `any` allows everything, and on a
+// Dart 3 SDK an exclusive `<3.0.0` upper bound for language 2.12+ becomes
+// `<4.0.0` (the null-safety compatibility rule). Alternatives collapse
+// through their bounds before the check.
+pub fn sdk_matches(constraint: str, version: str) -> bool fails { flux.Error } {
+    let v = parse_version(version)?
+    return sdk_bounds_allow(effective_dart_bounds(constraint, v.major)?, v)
+}
+
+pub fn flutter_matches(constraint: str, dart_constraint: str, version: str, is_root: bool) -> bool fails { flux.Error } {
+    if constraint.is_empty() { return true }
+    let bounds = effective_flutter_bounds(constraint, dart_constraint, is_root)?
+    if version.is_empty() { return false }
+    return sdk_bounds_allow(bounds, parse_version(version)?)
+}
+
+pub fn language_version(constraint: str) -> str fails { flux.Error } {
+    let lang = language_pair(bounds_of(parse_constraint(constraint)?))
+    return "${lang.0}.${lang.1}"
+}
+
+pub fn dart_sdk_bounds(active_version: str, constraints: Vec<str>) -> str fails { flux.Error } {
+    let v = parse_version(active_version)?
+    let bounds = SemBounds {}
+    for constraint in constraints {
+        intersect_bounds(mut bounds, effective_dart_bounds(constraint, v.major)?)
+    }
+    return format_bounds(bounds)
+}
+
+pub fn flutter_sdk_bounds(root_dart_constraint: str, root_flutter_constraint: str, dependency_constraints: Vec<str>) -> str fails { flux.Error } {
+    let bounds = effective_flutter_bounds(root_flutter_constraint, root_dart_constraint, true)?
+    for constraint in dependency_constraints {
+        if !constraint.is_empty() {
+            intersect_bounds(mut bounds, effective_flutter_bounds(constraint, "", false)?)
+        }
+    }
+    return format_bounds(bounds)
+}
+
+priv fn language_pair(bounds: SemBounds) -> (u64, u64) {
+    if bounds.lower is .Some(edge) { return (edge.v.major, edge.v.minor) }
+    return (2, 7)
+}
+
+priv fn language_at_least(bounds: SemBounds, major: u64, minor: u64) -> bool {
+    let lang = language_pair(bounds)
+    return lang.0 > major || (lang.0 == major && lang.1 >= minor)
+}
+
+priv fn effective_dart_bounds(constraint: str, sdk_major: u64) -> SemBounds fails { flux.Error } {
+    if constraint.is_empty() {
+        return SemBounds { upper: .Some(SemEdge { v: SemVer { major: 2, minor: 0, patch: 0 }, inc: false }) }
+    }
+    let bounds = bounds_of(parse_constraint(constraint)?)
+    if sdk_major >= 3 && language_at_least(bounds, 2, 12) && bounds.upper is .Some(edge) {
+        if !edge.inc && edge.v.major == 3 && edge.v.minor == 0 && edge.v.patch == 0 {
+            bounds.upper = .Some(SemEdge { v: SemVer { major: 4, minor: 0, patch: 0 }, inc: false })
+        }
+    }
+    return bounds
+}
+
+priv fn effective_flutter_bounds(constraint: str, dart_constraint: str, is_root: bool) -> SemBounds fails { flux.Error } {
+    if constraint.is_empty() { return SemBounds {} }
+    let bounds = bounds_of(parse_constraint(constraint)?)
+    // Dependency bounds and roots below Dart language 3.9 ignore Flutter's upper bound.
+    if !is_root || !language_at_least(bounds_of(parse_constraint(dart_constraint)?), 3, 9) {
+        bounds.upper = .None
+    }
+    return bounds
+}
+
+priv fn sdk_bounds_allow(bounds: SemBounds, v: SemVer) -> bool {
+    if bounds.lower is .Some(edge) {
+        let order = ver_cmp(v, edge.v)
+        if order < 0 || (order == 0 && !edge.inc) { return false }
+    }
+    if bounds.upper is .Some(edge) {
+        if edge.inc { return ver_cmp(v, edge.v) <= 0 }
+        return strict_upper(v, edge.v)
+    }
+    return true
+}
+
+priv fn intersect_bounds(mut bounds: SemBounds, next: SemBounds) {
+    if next.lower is .Some(edge) { tighten(mut bounds.lower, edge.v, edge.inc, 1) }
+    if next.upper is .Some(edge) { tighten(mut bounds.upper, edge.v, edge.inc, -1) }
+}
+
+pub fn format_version(version: str) -> str fails { flux.Error } {
+    let text = ""
+    append_version(mut text, parse_version(version)?)
+    text
+}
+
+pub fn format_constraint(constraint: str) -> str fails { flux.Error } {
+    let parsed = parse_constraint(constraint)?
+    if parsed.alternatives.is_empty() { return "any" }
+    let text = ""
+    for alt in parsed.alternatives {
+        if !text.is_empty() { text.push(" || ") }
+        for i in 0..alt.len() {
+            if i > 0 { text.push(" ") }
+            text.push(match alt[i].op {
+                .Eq => "", .Gt => ">", .Gte => ">=", .Lt => "<", .Lte => "<=",
+            })
+            append_version(mut text, alt[i].bound)
+        }
+    }
+    text
+}
+
+priv fn format_bounds(bounds: SemBounds) -> str {
+    let text = ""
+    if bounds.lower is .Some(edge) {
+        text.push(if edge.inc { ">=" } else { ">" })
+        append_version(mut text, edge.v)
+    }
+    if bounds.upper is .Some(edge) {
+        if !text.is_empty() { text.push(" ") }
+        text.push(if edge.inc { "<=" } else { "<" })
+        append_version(mut text, edge.v)
+    }
+    return text
+}
+
+priv fn append_version(mut text: str, v: SemVer) {
+    std.text.push_u64(mut text, v.major)
+    text.push(".")
+    std.text.push_u64(mut text, v.minor)
+    text.push(".")
+    std.text.push_u64(mut text, v.patch)
+    append_ids(mut text, "-", v.pre)
+    append_ids(mut text, "+", v.build)
+}
+
+priv fn append_ids(mut text: str, separator: str, ids: Vec<SemId>) {
+    for i in 0..ids.len() {
+        text.push(if i == 0 { separator } else { "." })
+        let id = ids[i]
+        if id.is_num { std.text.push_u64(mut text, id.num) }
+        else { text.push(id.text) }
+    }
+}
+
+pub fn singleton_matches(constraints: Vec<str>, version: str) -> bool fails { flux.Error } {
+    let v = parse_version(version)?
+    let sets: Vec<Vec<SemBounds>> = []
+    let matches_v = true
+    let unbounded_left = true
+    for constraint in constraints {
+        let parsed = parse_constraint(constraint)?
+        if parsed.alternatives.is_empty() { continue }
+        let ranges: Vec<SemBounds> = []
+        let has_unbounded = false
+        for alt in parsed.alternatives {
+            let range = alt_bounds(alt, true)
+            if range.lower.is_none() { has_unbounded = true }
+            ranges.push(range)
+        }
+        matches_v = matches_v && ranges_accept(ranges, v, false)
+        unbounded_left = unbounded_left && has_unbounded
+        sets.push(ranges)
+    }
+    if !matches_v || unbounded_left { return false }
+    // Each component of the intersection starts at an input lower bound.
+    // Check each boundary point and the open interval immediately to its right.
+    for ranges in sets {
+        for range in ranges {
+            if range.lower is .Some(edge) {
+                if sets_accept(sets, edge.v, true) { return false }
+                if ver_cmp(v, edge.v) != 0 && sets_accept(sets, edge.v, false) { return false }
+            }
+        }
+    }
+    return true
+}
+
+priv fn sets_accept(sets: Vec<Vec<SemBounds>>, v: SemVer, after: bool) -> bool {
+    for ranges in sets {
+        if !ranges_accept(ranges, v, after) { return false }
+    }
+    return true
+}
+
+priv fn ranges_accept(ranges: Vec<SemBounds>, v: SemVer, after: bool) -> bool {
+    for range in ranges {
+        if range.lower is .Some(edge) {
+            let order = ver_cmp(v, edge.v)
+            if order < 0 || (order == 0 && !after && !edge.inc) { continue }
+        }
+        if range.upper is .Some(edge) {
+            let order = ver_cmp(v, edge.v)
+            if order > 0 || (order == 0 && (after || !edge.inc)) { continue }
+        }
+        return true
+    }
+    return false
+}
+
+priv fn parse_version(version: str) -> SemVer fails { flux.Error } {
+    let text = trim_space(version)
+    let plus = text.find("+") ?? text.len()
+    let rest: view str = text[0..plus]
+    let build = if plus < text.len() {
+        parse_pre_ids(text[plus + 1..])?
+    } else {
+        Vec.new<SemId>()
+    }
+    let dash = rest.find("-") ?? rest.len()
+    let core: view str = rest[0..dash]
+    let pre = if dash < rest.len() {
+        parse_pre_ids(rest[dash + 1..])?
+    } else {
+        Vec.new<SemId>()
+    }
+    let nums: [u64; 3] = [0, 0, 0]
+    let start: u64 = 0
+    for i in 0..3 {
+        let end = core.find_from(".", start) ?? core.len()
+        let part: view str = core[start..end]
+        if part.is_empty() || !all_digits(part) {
+            fail flux.Error { message: "invalid version `$text`: `$part` is not a number" }
+        }
+        nums[i] = parse_num(part)?
+        if (end == core.len()) != (i == 2) {
+            fail flux.Error { message: "invalid version `$text`: expected major.minor.patch" }
+        }
+        if i < 2 { start = end + 1 }
+    }
+    return SemVer { major: nums[0], minor: nums[1], patch: nums[2], pre, build }
+}
+
+priv fn parse_num(part: view str) -> u64 fails { flux.Error } {
+    std.num.parse_u64(part) ?? fail flux.Error { message: "number too large to fit in target type" }
+}
+
+priv fn parse_pre_ids(text: view str) -> Vec<SemId> fails { flux.Error } {
+    if text.is_empty() {
+        fail flux.Error { message: "invalid version: empty pre-release" }
+    }
+    let ids: Vec<SemId> = []
+    let start: u64 = 0
+    while true {
+        let end = text.find_from(".", start) ?? text.len()
+        let part: view str = text[start..end]
+        if part.is_empty() {
+            fail flux.Error { message: "invalid version: empty pre-release identifier" }
+        }
+        if all_digits(part) {
+            ids.push(SemId { num: parse_num(part)? })
+        } else {
+            ids.push(SemId { text: part.to_owned(), is_num: false })
+        }
+        if end == text.len() { break }
+        start = end + 1
+    }
+    return ids
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    return true
+}
+
+priv fn is_any_word(t: str) -> bool {
+    if t.len() != 3 { return false }
+    return std.text.ascii_lower(t.byte(0)) == 'a'
+        && std.text.ascii_lower(t.byte(1)) == 'n'
+        && std.text.ascii_lower(t.byte(2)) == 'y'
+}
+
+priv fn sign_u64(a: u64, b: u64) -> i32 {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+priv fn str_sign(a: str, b: str) -> i32 {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+priv fn ident_cmp(a: SemId, b: SemId) -> i32 {
+    if a.is_num && b.is_num { return sign_u64(a.num, b.num) }
+    if !a.is_num && !b.is_num { return str_sign(a.text, b.text) }
+    if a.is_num { return -1 }
+    return 1
+}
+
+priv fn ids_cmp(a: Vec<SemId>, b: Vec<SemId>) -> i32 {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let order = ident_cmp(a[i], b[i])
+        if order != 0 { return order }
+    }
+    return sign_u64(a.len(), b.len())
+}
+
+priv fn core_cmp(a: SemVer, b: SemVer) -> i32 {
+    let major = sign_u64(a.major, b.major)
+    if major != 0 { return major }
+    let minor = sign_u64(a.minor, b.minor)
+    if minor != 0 { return minor }
+    return sign_u64(a.patch, b.patch)
+}
+
+priv fn ver_cmp(a: SemVer, b: SemVer) -> i32 {
+    let core = core_cmp(a, b)
+    if core != 0 { return core }
+    if a.pre.is_empty() != b.pre.is_empty() {
+        return if a.pre.is_empty() { 1 } else { -1 }
+    }
+    let pre = ids_cmp(a.pre, b.pre)
+    if pre != 0 { return pre }
+    return ids_cmp(a.build, b.build)
+}
+
+// Pub excludes a stable upper bound's whole prerelease line: no version with
+// that same core sorts before its minimum `-0` prerelease.
+priv fn strict_upper(v: SemVer, bound: SemVer) -> bool {
+    if bound.pre.is_empty() { return core_cmp(v, bound) < 0 }
+    return ver_cmp(v, bound) < 0
+}
+
+priv fn comp_allows(c: SemComp, v: SemVer) -> bool {
+    match c.op {
+        .Eq => ver_cmp(v, c.bound) == 0
+        .Gt => ver_cmp(v, c.bound) > 0
+        .Gte => ver_cmp(v, c.bound) >= 0
+        .Lte => ver_cmp(v, c.bound) <= 0
+        .Lt => strict_upper(v, c.bound)
+    }
+}
+
+priv fn constraint_allows(c: SemConstraint, v: SemVer) -> bool {
+    if c.alternatives.is_empty() { return true }
+    for alt in c.alternatives {
+        if all_comps(alt, v) { return true }
+    }
+    return false
+}
+
+priv fn all_comps(comps: Vec<SemComp>, v: SemVer) -> bool {
+    for comp in comps {
+        if !comp_allows(comp, v) { return false }
+    }
+    return true
+}
+
+// Pub's `nextBreaking`: zero-major carets bump the minor instead.
+priv fn append_caret(mut comps: Vec<SemComp>, move v: SemVer) fails { flux.Error } {
+    if v.major == std.u64.MAX || (v.major == 0 && v.minor == std.u64.MAX) {
+        fail flux.Error { message: "caret upper bound exceeds the version number limit" }
+    }
+    let upper = if v.major > 0 {
+        SemVer { major: v.major + 1, minor: 0, patch: 0 }
+    } else {
+        SemVer { major: 0, minor: v.minor + 1, patch: 0 }
+    }
+    comps.push(SemComp { op: .Gte, bound: v })
+    comps.push(SemComp { op: .Lt, bound: upper })
+}
+
+priv fn append_comparator(mut comps: Vec<SemComp>, token: str) fails { flux.Error } {
+    if token.starts_with("^") {
+        append_caret(mut comps, move parse_version(token[1..])?)?
+        return
+    }
+    let op: SemOp = if token.starts_with(">=") { .Gte }
+        else if token.starts_with("<=") { .Lte }
+        else if token.starts_with(">") { .Gt }
+        else if token.starts_with("<") { .Lt }
+        else { .Eq }
+    let offset: u64 = match op {
+        .Gte | .Lte => 2
+        .Gt | .Lt => 1
+        .Eq => 0
+    }
+    comps.push(SemComp { op, bound: parse_version(token[offset..])? })
+}
+
+// Blood's built-in trim handles ASCII only; Rust uses Unicode White_Space.
+priv fn trim_space(s: str) -> view str {
+    let start: u64 = 0
+    while start < s.len() {
+        let ch = std.text.decode_char(s, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    let end = s.len()
+    while end > start {
+        let last = s.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(s, last).c) { break }
+        end = last
+    }
+    return s[start..end]
+}
+
+// Spaces separate tokens; attached '<' and '>' also start a new token.
+priv fn constraint_tokens(s: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let ch = std.text.decode_char(s, at)
+        if std.text.is_whitespace(ch.c) {
+            if at > start { tokens.push(s[start..at].clone()) }
+            start = at + ch.len
+        } else if at > start && (ch.c == '<' || ch.c == '>') {
+            tokens.push(s[start..at].clone())
+            start = at
+        }
+        at += ch.len
+    }
+    if at > start { tokens.push(s[start..at].clone()) }
+    return tokens
+}
+
+priv fn parse_constraint(text: str) -> SemConstraint fails { flux.Error } {
+    let t = trim_space(text)
+    if t.is_empty() || is_any_word(t) { return SemConstraint {} }
+    let alts: Vec<Vec<SemComp>> = []
+    for alt_raw in text.split("||") {
+        let toks = constraint_tokens(alt_raw)
+        if toks.is_empty() {
+            fail flux.Error { message: "invalid version constraint `$t`" }
+        }
+        let comps: Vec<SemComp> = []
+        let i: u64 = 0
+        while i < toks.len() {
+            let tk = toks[i]
+            if tk == "^" || tk == ">=" || tk == "<=" || tk == ">" || tk == "<" {
+                if i + 1 >= toks.len() {
+                    fail flux.Error { message: "invalid version constraint `$t`: missing version after `$tk`" }
+                }
+                append_comparator(mut comps, "${tk}${toks[i + 1]}")?
+                i += 2
+            } else {
+                append_comparator(mut comps, tk)?
+                i += 1
+            }
+        }
+        alts.push(comps)
+    }
+    return SemConstraint { alternatives: alts }
+}
+
+priv fn bounds_of(c: SemConstraint) -> SemBounds {
+    let result = SemBounds {}
+    for i in 0..c.alternatives.len() {
+        let bounds = alt_bounds(c.alternatives[i], false)
+        if i == 0 {
+            result = bounds
+        } else {
+            widen(mut result.lower, move bounds.lower, 1)
+            widen(mut result.upper, move bounds.upper, -1)
+        }
+    }
+    return result
+}
+
+priv fn alt_bounds(comps: Vec<SemComp>, normalize_strict_upper: bool) -> SemBounds {
+    let bounds = SemBounds {}
+    for comp in comps {
+        if comp.op is .Eq | .Gt | .Gte {
+            tighten(mut bounds.lower, comp.bound, !(comp.op is .Gt), 1)
+        }
+        if normalize_strict_upper && comp.op is .Lt && comp.bound.pre.is_empty() {
+            let bound = SemVer {
+                major: comp.bound.major
+                minor: comp.bound.minor
+                patch: comp.bound.patch
+                pre: [SemId {}]
+            }
+            tighten(mut bounds.upper, bound, false, -1)
+        } else if comp.op is .Eq | .Lt | .Lte {
+            tighten(mut bounds.upper, comp.bound, !(comp.op is .Lt), -1)
+        }
+    }
+    return bounds
+}
+
+// Positive direction tightens a lower bound, negative an upper bound.
+priv fn tighten(mut edge: Option<SemEdge>, v: SemVer, inc: bool, direction: i32) {
+    if edge is .Some(old) {
+        let order = ver_cmp(v, old.v) * direction
+        if order < 0 || (order == 0 && (!old.inc || inc)) { return }
+    }
+    edge = .Some(SemEdge { v: v.clone(), inc })
+}
+
+priv fn widen(mut edge: Option<SemEdge>, move other: Option<SemEdge>, direction: i32) {
+    let .Some(old) = edge else { return }
+    let .Some(next) = other else {
+        edge = .None
+        return
+    }
+    let order = ver_cmp(next.v, old.v) * direction
+    if order < 0 || (order == 0 && next.inc && !old.inc) {
+        edge = .Some(next)
+    }
+}

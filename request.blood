@@ -1,0 +1,177 @@
+namespace flux.request
+
+pub struct Options { args: Vec<str> = [], forced: bool = false, no_cache: bool = false, no_daemon: bool = false }
+pub struct Request {
+    targets: Vec<str> = [], update_goldens: bool = false, flavor: Option<str> = .None,
+    defines: Vec<str> = [], regex_names: Vec<str> = [], plain_names: Vec<str> = [],
+    expanded: bool = false, workers: u64 = 0,
+}
+
+fn unknown_arity(arg: str) -> bool {
+    if arg.len() == 2 && arg.starts_with("-") {
+        let b = arg.byte(1)
+        return b != 'h' && b != 'v' && (std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b))
+    }
+    if !arg.starts_with("--") { return false }
+    for i in 2..arg.len() {
+        let b = arg.byte(i)
+        if b != '_' && b != '-' && !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    let name = if arg.starts_with("--no-") { arg[5..arg.len()] } else { arg[2..arg.len()] }
+    match name {
+        "help" | "pub" | "verbose" | "prefixed-errors" | "quiet" | "wrap" | "version" | "machine" | "color" | "version-check"
+        | "enable-analytics" | "disable-analytics" | "suppress-analytics" | "print-dtd" | "show-test-device" | "show-web-server-device"
+        | "ci" | "track-widget-creation" | "enable-impeller" | "enable-flutter-gpu" | "enable-hcpp" | "deprecated-js-interop"
+        | "experimental-faster-testing" | "start-paused" | "fail-fast" | "run-skipped" | "disable-service-auth-codes" | "disable-service-origin-check"
+        | "coverage" | "merge-coverage" | "branch-coverage" | "ipv6" | "update-goldens" | "test-assets" | "enable-vmservice"
+        | "ignore-timeouts" | "wasm" | "cross-origin-isolation" | "uninstall" | "dds" | "disable-dds" | "fatal-warnings" => false,
+        _ => true,
+    }
+}
+
+// A future option may or may not consume a separate value. Check both interpretations.
+fn protect(args: Vec<str>) fails { flux.Error } {
+    let option = true
+    let value = false
+    for arg in args {
+        let at_option = option
+        option = value
+        value = false
+        if !at_option { if !option { break }; continue }
+        if arg == "--" { continue }
+        let end = arg.find("=") ?? arg.len()
+        match arg[0..end] {
+            "--pub" => fail flux.Error { message: "--pub conflicts with flutter test --no-pub. Run `flux get` before testing." },
+            "--packages" => fail flux.Error { message: "--packages cannot override the project's .dart_tool/package_config.json during flux test." },
+            _ => (),
+        }
+        if flux.takes_value(arg) { value = true }
+        else { option = true; value = unknown_arity(arg) }
+    }
+}
+
+pub fn split(args: Vec<str>) -> Options fails { flux.Error } {
+    let opts = Options {}
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if flux.takes_value(arg) {
+            opts.args.push(arg.clone())
+            if i < args.len() { opts.args.push(args[i].clone()); i += 1 }
+            continue
+        }
+        match arg {
+            "--" => { for at in (i-1)..args.len() { opts.args.push(args[at].clone()) }; break },
+            "--flutter" => { opts.forced = true },
+            "--no-cache" => { opts.no_cache = true },
+            "--no-daemon" => { opts.no_daemon = true },
+            _ => opts.args.push(arg.clone()),
+        }
+    }
+    protect(opts.args)?
+    opts
+}
+
+fn unsupported(message: str) -> flux.Error { flux.Error { message: message.clone(), code: 7 } }
+
+fn validate_define(value: str) fails { flux.Error } {
+    let end = value.find("=") ?? fail unsupported("expected a KEY=VALUE Dart define")
+    let key = value[0..end]
+    if key.is_empty() || key == "FLUTTER_APP_FLAVOR" || key == "FLUTTER_APP_BUILD_NAME" || key == "FLUTTER_APP_BUILD_NUMBER" {
+        fail unsupported("invalid or reserved Dart define key")
+    }
+    for prefix in ["FLUTTER_VERSION", "FLUTTER_CHANNEL", "FLUTTER_GIT_URL", "FLUTTER_FRAMEWORK_REVISION", "FLUTTER_ENGINE_REVISION", "FLUTTER_DART_VERSION", "FLUTTER_ENABLED_FEATURE_FLAGS"] {
+        if key.starts_with(prefix) { fail unsupported("invalid or reserved Dart define key") }
+    }
+}
+
+pub fn parse(args: Vec<str>) -> Request fails { flux.Error } {
+    let req = Request {}
+    let i = 0u64
+    let positional = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional || !arg.starts_with("-") { req.targets.push(arg.clone()); continue }
+        if arg == "--" { positional = true; continue }
+        if arg == "--update-goldens" { req.update_goldens = true; continue }
+        let end = if arg.len() > 2 && (arg.starts_with("-n") || arg.starts_with("-r") || arg.starts_with("-j")) { 2u64 }
+            else { arg.find("=") ?? arg.len() }
+        let name = arg[0..end]
+        if !flux.takes_value(name) { fail unsupported("requested Flutter option requires Flutter") }
+        let value = if end < arg.len() {
+            let at = if arg.byte(end) == '=' { end + 1 } else { end }
+            arg[at..arg.len()].clone()
+        } else {
+            if i >= args.len() { fail unsupported("missing Flutter option value") }
+            i += 1
+            args[i-1].clone()
+        }
+        match name {
+            "--dart-define" => { if !value.is_empty() { validate_define(value)?; req.defines.push("-D$value") } },
+            "--flavor" => { req.flavor = .Some(value) },
+            "-n" | "--name" => req.regex_names.push(value),
+            "--plain-name" => req.plain_names.push(value),
+            "-j" | "--concurrency" => {
+                req.workers = std.num.parse_u64(value) ?? fail unsupported("invalid worker limit")
+                if req.workers == 0 { fail unsupported("worker limit must be positive") }
+            },
+            "-r" | "--reporter" => {
+                req.expanded = match value { "compact" => false, "expanded" => true, _ => fail unsupported("requested reporter requires Flutter") }
+            },
+            _ => fail unsupported("requested Flutter option requires Flutter"),
+        }
+    }
+    req
+}
+
+pub fn Request.filters(req: Request) -> str {
+    if req.regex_names.is_empty() && req.plain_names.is_empty() { return "" }
+    "[${std.json.encode(req.regex_names)},${std.json.encode(req.plain_names)}]"
+}
+
+const VALIDATOR: str = r#"import 'dart:convert';
+import 'dart:io';
+void main(List<String> patterns) {
+  for (final pattern in patterns) {
+    try {
+      RegExp(pattern);
+    } on FormatException catch (error) {
+      stderr.writeln("Couldn't parse --name ${jsonEncode(pattern)}: ${error.message}");
+      exitCode = 64;
+      return;
+    }
+  }
+}
+"#
+
+pub fn Request.validate_names(req: Request, dart: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError } {
+    if req.regex_names.is_empty() { return }
+    let nonce = std.sys.Random.bytes(16) ?? fail unsupported("creating name filter validation workspace")
+    let dir = std.path.join(std.sys.temp_dir(), "flux-regex-${std.enc.hex_str(nonce)}")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer std.sys.Fs.remove_tree(dir)?
+    let script = "$dir/validate_names.dart"
+    std.sys.write_text(script, VALIDATOR)?
+    let cmd = std.sys.command(dart)
+    cmd.cwd = dir.clone()
+    cmd.args = ["--disable-dart-dev", script]
+    for pattern in req.regex_names { cmd.args.push(pattern.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+    let deadline = std.sys.Clock.now() + 10000000000
+    while std.sys.Clock.now() < deadline {
+        flux.cancel.check()?
+        if child.wait_within(50000000)? is .Some(status) {
+            match status {
+                .Code { code: 0 } => return,
+                .Code { code: 64 } => fail flux.Error { code: 64, message: "invalid Flutter name filter" },
+                _ => fail unsupported("Dart name filter validation exited unsuccessfully"),
+            }
+        }
+    }
+    fail unsupported("Dart name filter validation timed out")
+}

@@ -1,0 +1,105 @@
+namespace flux.evidence
+
+@derive(std.Json)
+pub struct Selection { path: str, configuration: Option<str> }
+@derive(std.Json)
+pub struct Case { suite: str, name: std.json.Value, outcome: str }
+@derive(std.Json)
+pub struct Report {
+    version: u64 = 1, exit_code: i32 = 1, route: Option<str> = .None, compiler: Option<str> = .None, recoveries: u64 = 0,
+    selected: Vec<Selection> = [], cases: Vec<Case> = [], hook_launches: Vec<str> = [], worker_launches: Vec<str> = [],
+    uncompiled: Vec<str> = [], cache: Map<str, Vec<str>> = Map.new(), phases_us: Map<str, u64> = Map.new(),
+}
+
+pub linear struct Log {
+    file: Option<std.sys.AtomicFile>, path: str, start: u64, verbose: bool, report: Report = Report {},
+}
+
+pub fn open(verbose: bool) -> Log from {} needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { flux.Error, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let .Some(target) = std.sys.Env.var("FLUX_TEST_EVIDENCE") else { return Log { file: .None, path: "", start, verbose } }
+    let path = std.path.join(std.sys.Fs.resolve(".")?, target)
+    if std.sys.Fs.exists(path)? { fail flux.Error { message: "FLUX_TEST_EVIDENCE already exists: $path" } }
+    let file = std.sys.AtomicFile.create(path, 384) ?? fail flux.Error { message: "opening FLUX_TEST_EVIDENCE output" }
+    Log { file: .Some(move file), path, start, verbose }
+}
+
+pub fn discard(move log: Log) needs { std.sys.Fs } {
+    let Log { file, .. } = move log
+    match move file { .Some(f) => std.sys.AtomicFile.abort(move f), .None => () }
+}
+
+pub fn publish(mut log: Log, code: i32) needs { std.sys.Clock, std.sys.Fs } fails { flux.Error } {
+    if log.file is .Some(file) {
+        log.report.exit_code = code
+        log.report.phases_us.insert("total", (std.sys.Clock.now() - log.start) / 1000)
+        file.write_all(std.json.encode(log.report)) ?? fail flux.Error { message: "writing FLUX_TEST_EVIDENCE" }
+        // Creating a second link is atomic and must never overwrite a competing report.
+        std.sys.Fs.link_os(file.temp_path(), std.path.OsPath.from_str(log.path)) ?? fail flux.Error { message: "publishing FLUX_TEST_EVIDENCE" }
+    }
+}
+
+pub fn Log.elapsed(mut log: Log, name: str, ns: u64) needs { std.sys.Stdio } {
+    let us = ns / 1000
+    if log.verbose { std.sys.Stdio.eprintln("flux: $name took $us µs") }
+    if !log.path.is_empty() {
+        let elapsed = log.report.phases_us.get(name) ?? 0
+        log.report.phases_us.insert(name.clone(), elapsed + us)
+    }
+}
+
+pub fn Log.phase(mut log: Log, name: str, start: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    log.elapsed(name, std.sys.Clock.now() - start)
+}
+
+pub fn Log.cache(mut log: Log, stage: str, decision: str) {
+    if log.path.is_empty() { return }
+    let values = log.report.cache.remove(stage) ?? Vec.new<str>()
+    values.push(decision.clone())
+    log.report.cache.insert(stage.clone(), values)
+}
+
+// A failed bundle task cannot return its launch list to the reporting thread.
+pub fn hook(workspace: str, name: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if std.sys.Env.var("FLUX_TEST_EVIDENCE").is_none() { return }
+    let fd = std.sys.Fs.open("$workspace/hook-launches", .Append)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.write_all(fd, "$name\n")?
+}
+
+pub fn Log.failed_hooks(mut log: Log, workspace: str) needs { std.sys.Fs } {
+    if log.path.is_empty() || !log.report.hook_launches.is_empty() { return }
+    let names = std.sys.Fs.read_text("$workspace/hook-launches") ?? return
+    for name in names.split("\n") {
+        if !name.is_empty() { log.report.hook_launches.push(name.clone()) }
+    }
+}
+
+pub fn relative(root: str, path: str) -> str { std.path.relative(root, path).replace("\\", "/") }
+
+pub fn Log.select(mut log: Log, root: str, suites: Vec<str>, configs: Vec<str>) {
+    if log.path.is_empty() { return }
+    for i in 0..suites.len() {
+        let configuration: Option<str> = if configs[i].is_empty() { .None } else { .Some(relative(root, configs[i])) }
+        log.report.selected.push(Selection { path: relative(root, suites[i]), configuration })
+    }
+}
+
+fn case_name(name: str, defines: Vec<str>) -> std.json.Value {
+    for flag in defines {
+        let at = flag.find("=") ?? continue
+        if at + 1 < flag.len() && name.contains(flag[at+1..flag.len()]) {
+            let value = std.enc.hex_32(std.crypto.sha256(name))
+            return .Object { keys: std.buf.one("sha256"), values: std.buf.one<std.json.Value>(.Str { value }) }
+        }
+    }
+    .Str { value: name.clone() }
+}
+
+pub fn Log.record(mut log: Log, suite: str, results: flux.worker.Results, defines: Vec<str>) {
+    if log.path.is_empty() || !results.launched { return }
+    log.report.worker_launches.push(suite.clone())
+    for item in results.cases {
+        log.report.cases.push(Case { suite: suite.clone(), name: case_name(item.name, defines), outcome: item.outcome.clone() })
+    }
+}

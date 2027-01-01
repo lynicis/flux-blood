@@ -1,0 +1,162 @@
+namespace flux.hooks
+
+fn allowed_env(key: str) -> bool {
+    let name = std.text.ascii_upper_str(key)
+    for prefix in ["CARGO_", "CCACHE_", "DOTNET_", "NIX_", "NUGET_", "RUSTUP_", "CONAN_"] {
+        if name.starts_with(prefix) { return true }
+    }
+    let allowed = ["ANDROID_HOME", "ANDROID_NDK", "ANDROID_NDK_HOME", "ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_ROOT",
+        "APPDATA", "GOPATH", "HOME", "LIBCLANG_PATH", "LOCALAPPDATA", "PATH", "PATHEXT", "PROGRAMDATA", "PROCESSOR_ARCHITECTURE",
+        "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "WINDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]
+    for candidate in allowed { if candidate == name { return true } }
+    false
+}
+
+fn environment() -> Vec<str> needs { std.sys.Env } fails { std.Malformed } {
+    let result = Vec.new<str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let name = entry.key.to_str() ?? continue
+        if allowed_env(name) { result.push("$name=${entry.value.to_str()?}") }
+    }
+    result.sort()
+    result
+}
+
+fn platform() -> str { match std.os.target() { .MacOs => "macos", .Windows => "windows", _ => "linux" } }
+fn arch() -> str needs { std.sys.Env } fails { flux.Error } {
+    match std.os.host_arch() {
+        .Some(.Aarch64) => "arm64", .Some(.X86_64) => "x64", _ => fail unsupported("unsupported Flutter tester host"),
+    }
+}
+
+fn yaml_map(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> Option<yaml.NodeId> fails { flux.Error } {
+    let id = doc.get(parent, key) ?? return .None
+    if doc.is_null(id) { return .None }
+    if doc.kind(id) != .Map { fail error("expected $key to be a map") }
+    .Some(id)
+}
+
+fn yaml_key(doc: yaml.Doc, id: yaml.NodeId) -> str fails { flux.Error } {
+    if doc.kind(id) != .Scalar || doc.is_null(id) || (doc.scalar_style(id) == .Plain && (doc.as_bool(id).is_some() || doc.as_i64(id).is_some() || doc.as_u64(id).is_some() || doc.as_f64(id).is_some())) {
+        fail error("invalid hooks.user_defines; expected string keys")
+    }
+    doc.as_str(id) ?? fail error("invalid hooks.user_defines key")
+}
+
+fn define_value(doc: yaml.Doc, node: yaml.NodeId, mut budget: u64, depth: u64) -> str fails { flux.Error } {
+    if depth > 128 { fail error("excessive nesting in hooks.user_defines") }
+    let id = doc.resolve_with_budget(node, mut budget) ?? fail error("invalid hooks.user_defines alias")
+    if doc.kind(id) == .Scalar {
+        if doc.scalar_style(id) == .Plain {
+            if doc.is_null(id) { return "null" }
+            if doc.as_bool(id) is .Some(value) { return std.json.encode(value) }
+            if doc.as_i64(id) is .Some(value) { return std.json.encode(value) }
+            if doc.as_u64(id) is .Some(value) { return std.json.encode(value) }
+            if doc.as_f64(id) is .Some(value) { return std.json.encode(value) }
+        }
+        return std.json.encode(doc.as_str(id) ?? fail error("invalid hooks.user_defines scalar"))
+    }
+    let map = doc.kind(id) == .Map
+    let text = if map { "{" } else { "[" }
+    let cursor = doc.first_child(id)
+    while cursor is .Some(child) {
+        if text.len() != 1 { text.push(",") }
+        let value = child
+        if map {
+            text.push(std.json.encode(yaml_key(doc, child)?))
+            text.push(":")
+            value = doc.next_child(id, child) ?? fail error("invalid hooks.user_defines map")
+        }
+        text.push(define_value(doc, value, mut budget, depth + 1)?)
+        cursor = doc.next_child(id, value)
+    }
+    text.push(if map { "}" } else { "]" })
+    text
+}
+
+fn user_defines(doc: yaml.Doc) -> Map<str, str> fails { flux.Error } {
+    let out = Map.new<str, str>()
+    let root = doc.root_id() ?? return out
+    let hooks = yaml_map(doc, root, "hooks")? ?? return out
+    let defines = yaml_map(doc, hooks, "user_defines")? ?? return out
+    let cursor = doc.first_child(defines)
+    let budget = 10000u64
+    while cursor is .Some(key) {
+        let package = yaml_key(doc, key)?
+        let node = doc.next_child(defines, key) ?? fail error("invalid hooks.user_defines map")
+        let value = doc.resolve_with_budget(node, mut budget) ?? fail error("invalid hooks.user_defines alias")
+        if doc.kind(value) != .Map { fail error("invalid hooks.user_defines; expected package maps with string keys") }
+        out.insert(package, define_value(doc, value, mut budget, 0)?)
+        cursor = doc.next_child(defines, node)
+    }
+    out
+}
+
+fn enabled(doc: yaml.Doc, config: Option<yaml.NodeId>, global: std.json.Value, key: str, env: str, fallback: bool) -> bool
+    needs { std.sys.Env } fails { flux.Error } {
+    if config is .Some(map) && doc.get(map, key) is .Some(id) && !doc.is_null(id) {
+        if doc.scalar_style(id) != .Plain { fail error("Flutter project feature must be a boolean") }
+        return doc.as_bool(id) ?? fail error("Flutter project feature must be a boolean")
+    }
+    if global.get_view(key) is .Some(flag) && !flag.is_null() { return flag.as_bool() ?? fail error("Flutter global feature must be a boolean") }
+    let value = std.sys.Env.var(env) ?? return fallback
+    std.text.eq_ignore_ascii_case(value, "true")
+}
+
+fn asset_types(sdk: flux.probe.Sdk, doc: yaml.Doc) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env } fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let config: Option<yaml.NodeId> = .None
+    if doc.root_id() is .Some(root) && doc.get(root, "flutter") is .Some(flutter) { config = yaml_map(doc, flutter, "config")? }
+    let windows = std.os.target() == .Windows
+    let home = std.sys.Env.var(if windows { "APPDATA" } else { "HOME" }) ?? "."
+    let settings = "$home/.flutter_settings"
+    if !windows && !is_file(settings) {
+        let dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config/flutter"
+        settings = "$dir/settings"
+    }
+    let global: std.json.Value = .Null
+    if std.sys.Fs.exists(settings)? {
+        global = std.json.Value.parse(std.sys.Fs.read_text(settings)?) ?? fail error("invalid Flutter global settings")
+    }
+    let version = std.sys.Fs.read_text("${sdk.root}/bin/cache/flutter.version.json")?
+    let channel = field(std.json.Value.parse(version) ?? fail error("invalid Flutter version"), "channel")
+    if channel.is_empty() { fail error("missing Flutter SDK channel") }
+    let types = Vec.new<str>()
+    if enabled(doc, config, global, "enable-native-assets", "FLUTTER_NATIVE_ASSETS", true)? { types.push(CODE.clone()) }
+    if channel != "stable" && channel != "beta" && enabled(doc, config, global, "enable-dart-data-assets", "FLUTTER_DART_DATA_ASSETS", false)? { types.push(DATA.clone()) }
+    if types.is_empty() { fail error("build hooks are present, but no build hook asset types are enabled") }
+    types
+}
+
+fn config_json(types: Vec<str>, compiler: str) -> str needs { std.sys.Env } fails { flux.Error } {
+    let config = "{\"build_asset_types\":${std.json.encode(types)},\"linking_enabled\":false"
+    if types.contains(CODE) {
+        config.push(",\"extensions\":{\"code_assets\":{\"target_os\":\"${platform()}\",\"target_architecture\":\"${arch()?}\",\"link_mode_preference\":\"dynamic\"")
+        if std.os.target() == .MacOs { config.push(r#", "macos":{"target_version":13}"#) }
+        if !compiler.is_empty() { config.push(",\"c_compiler\":$compiler") }
+        config.push("}}")
+    }
+    config.push("}")
+    config
+}
+
+fn hook_input(name: str, package: str, dir: str, config: str, defines: Map<str, str>, pubspec: str,
+              edges: Vec<str>, routes: Map<str, Vec<Asset>>) -> str needs { std.sys.Fs } fails { flux.Error } {
+    let text = "{\"package_name\":${std.json.encode(name)},\"package_root\":${std.json.encode("$package/")},"
+    text.push("\"out_dir_shared\":${std.json.encode("$dir/shared/")},\"out_file\":${std.json.encode("$dir/output.json")},")
+    text.push("\"config\":$config,\"assets\":{")
+    let first = true
+    for dep in edges {
+        let assets = routes.get_view(dep) ?? continue
+        for asset in assets { let _ = validate_asset(asset, dep, true)? }
+        if !first { text.push(",") }
+        first = false
+        text.push("${std.json.encode(dep)}:${std.json.encode(assets)}")
+    }
+    text.push("}")
+    if defines.get_view(name) is .Some(values) {
+        text.push(",\"user_defines\":{\"workspace_pubspec\":{\"base_path\":${std.json.encode(pubspec)},\"defines\":$values}}")
+    }
+    text.push("}")
+    text
+}

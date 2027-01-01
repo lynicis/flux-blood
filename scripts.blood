@@ -1,0 +1,401 @@
+namespace flux.scripts
+
+priv struct Script {
+    command: str
+    description: Option<str>
+    env: Vec<(str, str)>
+}
+
+priv struct Config {
+    root: str
+    scripts: Map<str, Script>
+}
+
+pub fn execute(cmd: str, root: str, args: Vec<str>, _verbose: bool) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    match cmd {
+        "init" => initialize(root, args)?,
+        "run" => run(root, args)?,
+        "clean" => clean(root, args.contains("--all"))?,
+        _ => fail flux.Error { message: "unknown command `$cmd`" },
+    }
+}
+
+priv fn child_path(root: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), root, name)
+}
+
+priv fn initialize(root: str, args: Vec<str>) -> i32
+    needs { std.sys.Fs, std.sys.Stdio } fails { flux.Error, std.sys.IoError } {
+    let path = child_path(root, "flux.yaml")
+    if std.sys.Fs.exists(path) ?? false {
+        fail flux.Error { message: "$path already exists" }
+    }
+    let name = if args.len() == 2 { args[1].clone() }
+        else { std.path.file_name_in(std.path.host_flavor(), root) ?? "app" }
+    let rendered = render_name(name)
+    let text = "# flux scripts — run with `flux run <script>`\nname: $rendered\nscripts:\n  get: flux get\n  test: flutter test\n  analyze: dart analyze\n  build: flutter build apk\n"
+    try { std.sys.write_text(path, text)? } catch {
+        e => fail io_error("writing $path", e),
+    }
+    std.sys.Stdio.write_out("Created $path\n")?
+    0
+}
+
+priv fn render_name(name: str) -> str {
+    if name.is_empty() || name.starts_with("-") { return "'${name.replace("'", "''")}'" }
+    let bytes: [u8] = name
+    for b in bytes {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 95u8 || b == 43u8 || b == 47u8 || b == 94u8 || b == 45u8) {
+            return "'${name.replace("'", "''")}'"
+        }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    let reserved = match lower {
+        "true" | "false" | "null" | "yes" | "no" | "on" | "off" | ".inf" | "+.inf" | ".nan" => true,
+        _ => lower.starts_with("0x") || lower.starts_with("0o"),
+    }
+    let number: Option<f64> = try std.num.parse_f64(name)
+    if reserved || number.is_some() { "'$name'" } else { name.clone() }
+}
+
+priv fn regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    stat.kind == .File
+}
+
+priv fn config_from(start: str) -> Config needs { std.sys.Fs } fails { flux.Error } {
+    for filename in ["flux.yaml", "pubspec.yaml"] {
+        let dir = start.clone()
+        loop {
+            let path = child_path(dir, filename)
+            if regular_file(path) {
+                let text = try { std.sys.Fs.read_text(path)? } catch {
+                    std.sys.IoError { kind, path: source } => fail io_error("reading $path", std.sys.IoError { kind, path: source }),
+                    std.Malformed { .. } => fail flux.Error { message: "reading $path: stream did not contain valid UTF-8" },
+                }
+                let pubspec = filename == "pubspec.yaml"
+                let context = if pubspec { "parsing $path flux scripts" } else { "parsing $path" }
+                let parsed = try { parse_config(text, pubspec)? } catch {
+                    e => fail flux.Error { message: "$context: ${e.message}" },
+                }
+                match move parsed {
+                    .Some(scripts) => return Config { root: move dir, scripts: move scripts },
+                    .None => (),
+                }
+            }
+            let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
+            if parent.is_empty() || parent == dir { break }
+            dir = move parent
+        }
+    }
+    fail flux.Error { message: "no flux.yaml or pubspec.yaml with flux: scripts found in $start or any parent directory" }
+}
+
+priv fn parse_config(text: str, pubspec: bool) -> Option<Map<str, Script>> fails { flux.Error } {
+    let doc = try { yaml.Doc.parse_with(text, yaml.Options { allow_duplicate_keys: false, validate_aliases: true })? }
+    catch {
+        e => {
+            let message = if e.kind == .MultipleDocuments { "deserializing from YAML containing more than one document is not supported" }
+                else { "${e.msg} at line ${e.line} column ${e.col}" }
+            fail flux.Error { message: move message }
+        },
+    }
+    let scripts = Map.new<str, Script>()
+    let root = doc.root_id()
+    let map = if pubspec {
+        let .Some(id) = root else { return .None }
+        if custom_tag(doc, id) { return .None }
+        let .Some(section) = doc.get(id, "flux") else { return .None }
+        map_node(doc, section, "`flux` in pubspec.yaml must be a mapping")?
+    } else {
+        let .Some(id) = root else { fail flux.Error { message: "flux.yaml must be a YAML mapping" } }
+        map_node(doc, id, "flux.yaml must be a YAML mapping")?
+    }
+    if doc.get(map, "scripts") is .Some(id) {
+        let id = doc.resolve(id) ?? id
+        if !doc.is_null(id) || custom_tag(doc, id) {
+            let section = if pubspec { "`flux.scripts` in pubspec.yaml" } else { "`scripts`" }
+            let id = map_node(doc, id, "$section must be a mapping")?
+            let current = doc.first_child(id)
+            while current is .Some(key) {
+                let .Some(value) = doc.next_child(id, key) else { break }
+                let .Some(name) = string_node(doc, key) else { fail flux.Error { message: "script names must be strings" } }
+                let script = parse_script(doc, name, value)?
+                scripts.insert(move name, move script)
+                current = doc.next_child(id, value)
+            }
+        }
+    }
+    .Some(move scripts)
+}
+
+priv fn map_node(doc: yaml.Doc, id: yaml.NodeId, message: str) -> yaml.NodeId fails { flux.Error } {
+    let node = doc.resolve(id) ?? id
+    if doc.kind(node) != .Map || custom_tag(doc, node) { fail flux.Error { message: message.clone() } }
+    node
+}
+
+priv fn parse_script(doc: yaml.Doc, name: str, id: yaml.NodeId) -> Script fails { flux.Error } {
+    let node = doc.resolve(id) ?? id
+    let description: Option<str> = .None
+    let env: Vec<(str, str)> = []
+    let command = if doc.kind(node) == .Map && !custom_tag(doc, node) {
+        let .Some(run) = doc.get(node, "run") else { fail flux.Error { message: "script `$name` is missing `run`" } }
+        let .Some(command) = string_node(doc, run) else { fail flux.Error { message: "script `$name` is missing `run`" } }
+        if doc.get(node, "description") is .Some(desc) { description = string_node(doc, desc) }
+        if doc.get(node, "env") is .Some(id) {
+            let map = doc.resolve(id) ?? id
+            if doc.kind(map) == .Map && !custom_tag(doc, map) {
+                let current = doc.first_child(map)
+                while current is .Some(key) {
+                    let .Some(value) = doc.next_child(map, key) else { break }
+                    let .Some(key_text) = string_node(doc, key) else { fail flux.Error { message: "script `$name` has an invalid `env` entry" } }
+                    let .Some(value_text) = scalar_node(doc, value, false) else { fail flux.Error { message: "script `$name` has an invalid `env` entry" } }
+                    env.push((move key_text, move value_text))
+                    current = doc.next_child(map, value)
+                }
+            }
+        }
+        move command
+    } else {
+        let .Some(command) = string_node(doc, node) else { fail flux.Error { message: "script `$name` must be a string or mapping" } }
+        move command
+    }
+    if command.trim().is_empty() { fail flux.Error { message: "script `$name` has an empty command" } }
+    Script { command: move command, description: move description, env: move env }
+}
+
+priv fn custom_tag(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    let .Some(tag) = doc.tag(id) else { return false }
+    let prefix: [u8] = "tag:yaml.org,2002:"
+    let shorthand: [u8] = "!!"
+    tag.len > 1 && !(tag.len >= prefix.len && tag[0..prefix.len] == prefix) && tag[0..2] != shorthand
+}
+
+priv fn string_node(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> { scalar_node(doc, id, true) }
+
+priv fn scalar_node(doc: yaml.Doc, id: yaml.NodeId, string_only: bool) -> Option<str> {
+    let node = doc.resolve(id) ?? id
+    if doc.is_null(node) || custom_tag(doc, node) { return .None }
+    let .Some(text) = doc.as_str(node) else { return .None }
+    if doc.as_bool(node) is .Some(value) {
+        return if string_only { .None } else { .Some(if value { "true" } else { "false" }) }
+    }
+    // Serde treats decimal-looking strings with a leading zero as strings, not numbers.
+    let unsigned = if text.starts_with("+") || text.starts_with("-") { text[1..text.len()] } else { text }
+    if unsigned.len() > 1 && unsigned.byte(0) == 48u8 && unsigned.byte(1) >= 48u8 && unsigned.byte(1) <= 57u8
+        && !unsigned.contains(".") && !unsigned.contains("e") && !unsigned.contains("E") {
+        return .Some(move text)
+    }
+    if doc.as_i64(node) is .Some(value) { return if string_only { .None } else { .Some("$value") } }
+    if doc.as_u64(node) is .Some(value) { return if string_only { .None } else { .Some("$value") } }
+    if doc.as_f64(node) is .Some(value) {
+        if string_only { return .None }
+        let rendered = ""
+        std.text.push_f64_shortest(mut rendered, value)
+        return .Some(match rendered { "NaN" => ".nan", "inf" => ".inf", "-inf" => "-.inf", _ => move rendered })
+    }
+    .Some(move text)
+}
+
+priv fn run(root: str, args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { flux.Error, std.sys.IoError } {
+    let config = config_from(root)?
+    let list = false
+    let options = true
+    let script: Option<u64> = .None
+    let arg_start = 0u64
+    while arg_start < args.len() {
+        let arg = args[arg_start]
+        if options && arg == "--list" { list = true }
+        else if options && arg == "--" { options = false }
+        else if script.is_none() { script = .Some(arg_start) }
+        else { break }
+        arg_start += 1
+    }
+    if list { print_scripts(config.scripts)?; return 0 }
+    let .Some(script_index) = script else { fail flux.Error { message: "provide a script name, or use `flux run --list`" } }
+    let name = args[script_index]
+    let .Some(body) = config.scripts.get_view(name) else {
+        let names = sorted_names(config.scripts)
+        let message = "script `$name` is not defined in flux.yaml or pubspec.yaml"
+        if !names.is_empty() { message.push(" (available: ${std.text.join(names, ", ")})") }
+        fail flux.Error { message: move message }
+    }
+    try { launch(config.root, name, body, args.view_of()[arg_start..args.len()])? } catch {
+        std.Malformed { .. } => fail flux.Error { message: "running script `$name`: nul byte found in provided data" },
+        std.sys.IoError { kind, path } => fail io_error("running script `$name`", std.sys.IoError { kind, path }),
+    }
+}
+
+priv fn sorted_names(scripts: Map<str, Script>) -> Vec<str> {
+    let names = Vec.with_capacity<str>(scripts.len())
+    for name in scripts.keys_view() { names.push(name.clone()) }
+    names.sort()
+    move names
+}
+
+priv fn print_scripts(scripts: Map<str, Script>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if scripts.is_empty() { std.sys.Stdio.write_out("No scripts defined in flux.yaml or pubspec.yaml.\n")?; return }
+    let names = sorted_names(scripts)
+    let width = 0u64
+    for name in names { if name.len() > width { width = name.len() } }
+    for name in names {
+        let line = name.clone()
+        if scripts.get_view(name) is .Some(script) {
+            if script.description is .Some(description) {
+                let chars = 0u64
+                for _ in name.chars() { chars += 1 }
+                for _ in chars..width { line.push(" ") }
+                line.push("  ")
+                line.push(description)
+            }
+        }
+        line.push("\n")
+        std.sys.Stdio.write_out(line)?
+    }
+}
+
+priv fn raw_word(word: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(word.len())
+    bytes.push_str(word)
+    move bytes
+}
+
+priv fn launch(root: str, name: str, script: Script, args: [str]) -> i32
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let env = std.sys.Env.snapshot()
+    env = std.sys.EnvMap.set(move env, "FLUX_ROOT", root)?
+    env = std.sys.EnvMap.set(move env, "FLUX_SCRIPT", name)?
+    for (key, value) in script.env { env = std.sys.EnvMap.set(move env, key, value)? }
+    let argv = Vec.with_capacity<std.bytes.Bytes>(4 + args.len)
+    if std.os.target() is .Windows {
+        argv.push(raw_word("cmd"))
+        argv.push(raw_word("/C"))
+        argv.push(raw_word(script.command))
+    } else {
+        argv.push(raw_word("sh"))
+        argv.push(raw_word("-c"))
+        if uses_positional(script.command) { argv.push(raw_word(script.command)) }
+        else { argv.push(raw_word("${script.command} \"$$@\"")) }
+        argv.push(raw_word(name))
+    }
+    for arg in args { argv.push(raw_word(arg)) }
+    let command = std.sys.RawCommand { argv: move argv, cwd: root.clone(), env: .Some(move env) }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    match std.sys.run_raw_inherit(command, opts)? {
+        .Code { code } => code.to_i32(),
+        _ => 1,
+    }
+}
+
+priv fn uses_positional(command: str) -> bool {
+    if command.contains("$$@") || command.contains("$${@}") || command.contains("$$*") || command.contains("$${*}") { return true }
+    for i in 1u64..10u64 {
+        if command.contains("$$$i") || command.contains("$${$i") { return true }
+    }
+    false
+}
+
+// This inode is shared with Rust and Blood Flutter runners; never remove it during clean.
+pub fn project_lock(root: str, exclusive: bool) -> std.os.Fd from {}
+    needs { std.sys.Fs } fails { flux.Error } {
+    let resolved = try { std.sys.Fs.resolve(root)? } catch { e => fail io_error("resolving project directory", e) }
+    let path = child_path(resolved, ".flux-test.lock")
+    let lock = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch { e => fail io_error("opening $path", e) }
+    errdefer release(move lock)
+    let mode: std.os.FlockMode = if exclusive { .ExclusiveNonBlocking } else { .SharedNonBlocking }
+    try { std.sys.Fs.lock(lock, mode)? } catch {
+        e => {
+            if e.kind == .WouldBlock {
+                let message = if exclusive { "Flutter tests or another cleanup are active. Retry `flux clean` after they finish." }
+                    else { "Project cleanup is active. Retry after it finishes." }
+                fail flux.Error { message: move message }
+            }
+            fail io_error("locking $path", e)
+        },
+    }
+    move lock
+}
+
+pub fn release(move lock: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn clean(root: str, all: bool) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, flux.cancel.Console }
+    fails { flux.Error, std.sys.IoError, std.Malformed } {
+    let lock = project_lock(root, true)?
+    defer release(move lock)
+    flux.flutter.stop_daemon(root)?
+    let targets = ["build", ".dart_tool", ".flutter-plugins", ".flutter-plugins-dependencies", ".packages", "pubspec.lock"]
+    let size = 0u64
+    let count = 0u64
+    for name in targets {
+        if !all && name == "pubspec.lock" { break }
+        let path = child_path(root, name)
+        let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let .Some(meta) = meta else { continue }
+        try {
+            if meta.kind == .Dir {
+                size += tree_bytes(path)?
+                std.sys.Fs.remove_tree(path)?
+            } else {
+                size += meta.len
+                std.sys.Fs.remove(path)?
+            }
+        } catch {
+            std.sys.IoError { kind, path: source } => fail io_error("removing $path", std.sys.IoError { kind, path: source }),
+            flux.Error { message, code } => fail flux.Error { message, code },
+        }
+        count += 1
+    }
+    if count == 0 { std.sys.Stdio.write_out("Already clean.\n")? }
+    else { std.sys.Stdio.write_out("Removed $count item(s), freed ${size_label(size)}.\n")? }
+    0
+}
+
+priv fn tree_bytes(root: str) -> u64 needs { std.sys.Fs } fails { flux.Error, std.sys.IoError } {
+    let sum = 0u64
+    let entries = try { std.sys.Fs.list_lossless(root)? } catch { e => fail io_error("reading $root", e) }
+    for entry in entries.entries {
+        let path = child_path(root, entry.name)
+        let info = std.sys.Fs.lstat(path)?
+        sum += if info.kind == .Dir { tree_bytes(path)? } else { info.len }
+    }
+    let path = std.path.OsPath.from_str(root)
+    for name in entries.invalid {
+        let info = std.sys.Fs.stat_os(path.join(name))?
+        sum += info.len
+    }
+    sum
+}
+
+priv fn size_label(size: u64) -> str {
+    let unit = if size >= 1_073_741_824u64 { ("GB", 1_073_741_824u64) }
+        else if size >= 1_048_576u64 { ("MB", 1_048_576u64) }
+        else if size >= 1_024u64 { ("KB", 1_024u64) }
+        else { return "$size B" }
+    let (label, divisor) = unit
+    let amount = std.text.fmt_f64_fixed_ties_even(size.to_f64() / divisor.to_f64(), 1)
+    "$amount $label"
+}
+
+priv fn io_error(context: str, error: std.sys.IoError) -> flux.Error {
+    let detail = match error.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        .Other { code } => "os error $code",
+        _ => "I/O error",
+    }
+    flux.Error { message: "$context: $detail" }
+}

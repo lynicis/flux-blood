@@ -1,0 +1,66 @@
+namespace flux.warm
+
+test "warm hit repairs graph without rewriting metadata, but rejects stale and partial payloads" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("flux-warm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("app")?
+        let cache = temp.join("cache")?
+        let warm = temp.join("flux/warm")?
+        let dep = temp.join("path dep #1")?
+        let hosted = temp.join("cache/hosted/pub.dev/hosted-1.0.0")?
+        let manifest = "name: app\nversion: 1.0.0\nenvironment: {sdk: '^3.0.0'}\ndependencies: {dep: {path: '../path dep #1'}, hosted: any}\n"
+        let dep_text = "name: dep\nversion: 1.0.0\nenvironment: {sdk: '^3.1.0'}\n"
+        let hosted_text = "name: hosted\nversion: 1.0.0\nenvironment: {sdk: '^3.0.0'}\n"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(dep)?
+        std.sys.Fs.make_dir_all(hosted)?
+        std.sys.write_text(std.path.join(root, "pubspec.yaml"), manifest)?
+        std.sys.write_text(std.path.join(dep, "pubspec.yaml"), dep_text)?
+        std.sys.write_text(std.path.join(hosted, "pubspec.yaml"), hosted_text)?
+        let app = flux.project.parse(manifest, root)?
+        let packages: Vec<flux.Package> = [
+            flux.Package { dep: (app.deps.get(0)?).clone(), manifest: flux.project.parse(dep_text, dep)?, dir: dep.clone(), label: "direct main" },
+            flux.Package { dep: (app.deps.get(1)?).clone(), manifest: flux.project.parse(hosted_text, "")?, dir: hosted.clone(), label: "direct main" },
+        ]
+        let project = flux.Project { root: root.clone(), manifest: app, cache: cache.clone(), dart: "3.14.2" }
+        let outputs = flux.project.build_outputs(project, packages)?
+        let graph_path = std.path.join(root, ".dart_tool/package_graph.json")
+        let config_path = std.path.join(root, ".dart_tool/package_config.json")
+        let sdk = flux.project.Sdk { dart: "3.14.2" }
+        let lock = "packages: {}\n"
+        std.sys.write_text(std.path.join(root, "pubspec.lock"), lock)?
+        flux.project.write_outputs(root, sdk.flutter, outputs.config, outputs.graph)?
+        flux.warm.record_in(warm, project, packages, outputs, lock)?
+        let before = std.sys.Fs.stat(config_path)?
+        std.sys.Fs.remove(graph_path)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", temp.path())
+            std.sys.Env.Test.set("PUB_CACHE", cache)
+            assert flux.warm.restore(root, "3.14.2")?
+        }
+        assert std.sys.Fs.read_text(graph_path)? == outputs.graph
+        assert std.sys.Fs.stat(config_path)?.inode == before.inode
+        let entry = flux.warm.cache_file(warm, root)
+        let valid = std.sys.Fs.read_text(entry)?
+        let annotated = valid.replace("{\"key\":", "{\"untouched_on_hit\":true,\"key\":")
+        std.sys.write_text(entry, annotated)?
+        assert flux.warm.restore_in(warm, root, cache, sdk)?
+        assert std.sys.Fs.read_text(entry)? == annotated
+        std.sys.write_text(entry, valid.replace("package_graph", "old_graph"))?
+        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        let partial = std.json.decode<WarmEntry>(valid)?
+        partial.packages.pop()?
+        std.sys.write_text(entry, std.json.encode(partial))?
+        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        std.sys.write_text(entry, valid)?
+        assert !flux.warm.restore_in(warm, root, cache, flux.project.Sdk { dart: "3.14.3" })?
+        std.sys.Fs.remove(std.path.join(hosted, "pubspec.yaml"))?
+        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        std.sys.write_text(std.path.join(hosted, "pubspec.yaml"), hosted_text)?
+        std.sys.write_text(std.path.join(dep, "pubspec.yaml"), "${dep_text}description: updated\n")?
+        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        std.sys.Fs.remove(std.path.join(dep, "pubspec.yaml"))?
+        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+    }
+}

@@ -1,0 +1,110 @@
+namespace flux.packages
+
+test "install edit moves a block dependency without spilling into unrelated YAML" {
+    let before = "name: app\r\ndependencies: # runtime\r\n    tool:\r\n        path: ../tool\r\n\r\n        version: ^2.0.0\r\n# icons\r\n    icons: ^1.0.0\r\n\r\n# tests\r\ndev_dependencies:\r\n    test: any"
+    let removed = edit_dependency(before, "dependencies", "tool", .None)?
+    let edited = edit_dependency(removed, "dev_dependencies", "tool", .Some("^3.0.0"))?
+    assert edited == "name: app\r\ndependencies: # runtime\r\n# icons\r\n    icons: ^1.0.0\r\n\r\n# tests\r\ndev_dependencies:\r\n    test: any\r\n    tool: ^3.0.0"
+}
+
+test "install edit preserves flow entries with embedded punctuation and the section comment" {
+    let before = "name: app\ndependencies: {tool: {git: {url: 'https://repo/a,b', ref: main}}, icons: '^1.0.0'} # runtime\n"
+    let added = edit_dependency(before, "dependencies", "test", .Some("'>=1.0.0 <2.0.0'"))?
+    let removed = edit_dependency(added, "dependencies", "tool", .None)?
+    assert removed.contains("# runtime\n")
+    let manifest = flux.project.parse(removed, "/tmp")?
+    assert manifest.deps.len() == 2
+    assert manifest.deps[0].name == "icons"
+    assert manifest.deps[0].constraint == "^1.0.0"
+    assert manifest.deps[1].name == "test"
+    assert manifest.deps[1].constraint == ">=1.0.0 <2.0.0"
+}
+
+test "install edit inserts a missing section before the YAML end marker" {
+    let before = "---\nname: app\n...\n"
+    let edited = edit_dependency(before, "dev_dependencies", "tool", .Some("any"))?
+    assert edited == "---\nname: app\n\ndev_dependencies:\n  tool: any\n...\n"
+}
+
+test "install package specifications reject unsafe names and empty constraints" {
+    assert (try parse_spec("../tool")).is_err()
+    assert (try parse_spec("tool: \t")).is_err()
+    let parsed = parse_spec("tool:>=1.0.0 <2.0.0")?
+    assert parsed.0 == "tool"
+    assert parsed.1 == ">=1.0.0 <2.0.0"
+}
+
+test "install add prefers a non-retracted stable release even with hyphenated build metadata" {
+    let dep = flux.Dependency { name: "tool" }
+    let releases: Vec<flux.Package> = [
+        flux.Package { dep: dep.clone(), manifest: flux.Manifest { name: "tool", version: "3.0.0" }, retracted: true },
+        flux.Package { dep: dep.clone(), manifest: flux.Manifest { name: "tool", version: "2.0.0-beta" } },
+        flux.Package { dep: dep, manifest: flux.Manifest { name: "tool", version: "1.0.0+local-build" } },
+    ]
+    assert latest(releases, "tool")? == "^1.0.0+local-build"
+}
+
+test "install options do not consume literal package names" {
+    let opts = options(["--dev", "tool", "--", "--dry-run"])
+    assert opts.dev && !opts.dry_run
+    assert opts.names == ["tool", "--dry-run"]
+}
+
+test "install edits a flow mapping on a continuation line without touching its neighbors" {
+    let before = "name: app\ndependencies:\n  {icons: ^1.0.0}\nflutter:\n  uses-material-design: true\n"
+    let edited = edit_dependency(before, "dependencies", "tool", .Some("any"))?
+    assert edited == "name: app\ndependencies:\n  {icons: ^1.0.0, tool: any}\nflutter:\n  uses-material-design: true\n"
+}
+
+test "install removes a final entry with mixed line endings" {
+    let before = "name: app\r\ndependencies:\n  # café\n  tool: any"
+    let edited = edit_dependency(before, "dependencies", "tool", .None)?
+    assert edited == "name: app\r\ndependencies:\n  # café"
+}
+
+test "install offline rejects an absent hosted package without writing project outputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let temp = std.r#test.TempDir.with_prefix("flux-install")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let lock = temp.join("pubspec.lock")?
+        let contents = "# Existing lock\npackages: {}\n"
+        std.sys.write_text(lock, contents)?
+        let dep = flux.Dependency { name: "tool", constraint: "^1.0.0" }
+        let pkg = flux.Package {
+            dep: dep.clone(), label: "direct main", dir: temp.join("absent")?,
+            manifest: flux.Manifest { name: "tool", version: "1.0.0" },
+        }
+        let project = flux.Project {
+            root: root.clone(), manifest: flux.Manifest { name: "app", sdk: "^3.0.0", deps: [dep] },
+            dart: "3.8.0", cache: temp.join("cache")?, locked: [pkg], lock_text: .Some(contents.clone()),
+        }
+        let error = try { lock_get(project, InstallOptions { offline: true })?; "" } catch {
+            flux.Error { message, .. } => message,
+            _ => ?,
+        }
+        assert error.contains("`tool 1.0.0` is not in the pub cache")
+        assert std.sys.Fs.read_text(lock)? == contents
+        assert !std.sys.Fs.exists(temp.join(".dart_tool")?)?
+    }
+}
+
+test "install get dry-run uses a Dart override without replacing an existing lock or config" {
+    provide { std.sys.Host, std.tasks.PoolTasks, flux.registry.Transport } {
+        let temp = std.r#test.TempDir.with_prefix("flux-install-dry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let manifest = temp.join("pubspec.yaml")?
+        let lock = temp.join("pubspec.lock")?
+        let config = temp.join(".dart_tool/package_config.json")?
+        std.sys.Fs.make_dir_all(temp.join(".dart_tool")?)?
+        std.sys.write_text(manifest, "name: app\nenvironment:\n  sdk: ^3.0.0\n")?
+        let original = "# Hand-edited header\npackages: {}\n"
+        std.sys.write_text(lock, original)?
+        std.sys.write_text(config, "unchanged\n")?
+        assert execute("get", root, ["--dry-run", "--dart-version", "3.8.0"], false)? == 0
+        assert std.sys.Fs.read_text(lock)? == original
+        assert std.sys.Fs.read_text(config)? == "unchanged\n"
+        assert !std.sys.Fs.exists(temp.join(".dart_tool/package_graph.json")?)?
+    }
+}
