@@ -1,0 +1,66 @@
+name: Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Flux release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    env:
+      BLOOD_TOOLCHAIN: local
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch release source with LF line endings
+        shell: pwsh
+        run: |
+          if ($env:TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected vX.Y.Z' }
+          git -c core.autocrlf=false clone --branch $env:TAG --depth 1 "https://github.com/$env:GITHUB_REPOSITORY.git" source
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch release source' }
+          if (!(Select-String -Path source/package.blood -SimpleMatch 'toolchain: "0.0.25"')) { throw 'Update Blood pin' }
+      - name: Install pinned Blood and libcurl with Windows TLS
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP/blood.zip"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') { throw 'Bad Blood checksum' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/blood"
+          "$env:RUNNER_TEMP/blood/bin" >> $env:GITHUB_PATH
+          vcpkg install 'curl[core,schannel]:x64-windows'
+      - name: Build and test packaged executable
+        working-directory: source
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $curl = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows"
+          $env:INCLUDE = "$curl/include;$env:INCLUDE"
+          $env:LIB = "$curl/lib;$env:LIB"
+          Copy-Item "$curl/lib/libcurl.lib" "$curl/lib/curl.lib"
+          New-Item -ItemType Directory dist
+          Copy-Item "$curl/bin/*.dll",../LICENSE dist
+          Copy-Item "$curl/share/curl/copyright" dist/CURL-LICENSE.txt
+          Copy-Item "$env:RUNNER_TEMP/blood/LICENSE" dist/BLOOD-LICENSE.txt
+          Copy-Item "$env:RUNNER_TEMP/blood/UNICODE-LICENSE.txt","$env:RUNNER_TEMP/blood/THIRD-PARTY-NOTICES.md" dist
+          blood pkg fetch
+          git diff --exit-code HEAD -- package.lock
+          blood --frozen check
+          blood --frozen build --release -o dist/flux.exe
+          if ((& ./dist/flux.exe --version) -ne "flux $($env:TAG.Substring(1))") { throw 'Version mismatch' }
+          & ./dist/flux.exe --help
+          Compress-Archive -Path dist/* -DestinationPath "../flux-$env:TAG-windows-x86_64.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flux-windows
+          path: flux-*-windows-x86_64.zip
+          if-no-files-found: error
+          compression-level: 0
