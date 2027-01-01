@@ -1,0 +1,66 @@
+# ![Flux — packages, tests, and scripts for Flutter and Dart](docs/assets/flux.png)
+
+Flux is a native package manager and test runner written in [Blood](https://blood-lang.org/). It reads your existing `pubspec.yaml`, shares the pub cache, and keeps compatible versions from `pubspec.lock`.
+
+## Build from source
+
+Install [Blood](https://github.com/anomalyco/blood#get-started) and the libcurl development headers. This project pins Blood `0.0.25` in [package.blood](package.blood).
+
+From the repository root on macOS or Linux:
+
+```sh
+mkdir -p bin
+blood build -o bin/flux
+export PATH="$PWD/bin:$PATH"
+flux --version
+```
+
+The `export` applies to the current shell. To keep Flux available, copy `bin/flux` to a directory on your `PATH`.
+
+## Use it in a project
+
+In a Flutter project, make sure `flutter` is on your `PATH` or set `FLUTTER_ROOT` to the SDK directory. Then run:
+
+```sh
+flux get              # Install dependencies and write .dart_tool/package_config.json
+flux deps             # Show the resolved dependency tree
+flux test             # Run the test suite
+```
+
+To run one file, use `flux test test/widget_test.dart`. To work from another directory, use `flux -C path/to/app get`.
+
+### Manage dependencies
+
+| Task | Command |
+| --- | --- |
+| Search pub.dev and inspect a package | `flux search http`, `flux info http` |
+| Add a dependency or a dev dependency | `flux add http`, `flux add mocktail --dev` |
+| Check for newer versions | `flux outdated` |
+| Preview an upgrade, then apply it | `flux upgrade http --dry-run`, `flux upgrade http` |
+| Remove a dependency | `flux remove http` |
+
+Use `flux get --offline` when you have a lockfile and the packages are already cached. Use `flux get --dry-run` to preview resolution without writing files.
+
+### Run standalone Dart tests
+
+For a pure Dart project without an SDK, choose a target version that satisfies your project and its dependencies. If your tests import `package:test/test.dart`, include `test` in `dev_dependencies` before resolving:
+
+```sh
+flux get --dart-version 3.12.0
+flux test test/calculator_test.dart
+```
+
+The built-in interpreter supports a subset of Dart and accepts one test file at a time. Flutter tests still require the Flutter SDK.
+
+### Run project scripts
+
+Run `flux init` to create a starter `flux.yaml`, then add commands under `scripts`:
+
+```yaml
+scripts:
+  check: dart analyze && flux test
+```
+
+List scripts with `flux run --list` and run this one with `flux run check`. Unlike `flux test`, `flux run test` runs whatever command you named `test` in your configuration.
+
+Run `flux --help` for the full command list. For help with a specific command, use `flux help get` or `flux help test`.
