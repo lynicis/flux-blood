@@ -1,0 +1,54 @@
+name: Windows packages
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2025
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Test npm and Scoop installs
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = $env:TAG.Substring(1)
+          npm install --offline --ignore-scripts --prefix npm-test "./dist/flux-blood-$version.tgz"
+          if ((& ./npm-test/node_modules/.bin/flux.cmd --version) -ne "flux $version") { throw 'npm version mismatch' }
+          $env:SCOOP = "$env:RUNNER_TEMP/scoop"
+          $scoop = "$env:SCOOP/apps/scoop/current"
+          git clone --no-checkout https://github.com/ScoopInstaller/Scoop.git $scoop
+          git -C $scoop checkout --detach fdd8f6a77e42e9650a53b0a6f033b92f263e6dc5
+          & "$scoop/bin/scoop.ps1" install ./dist/flux-blood.json
+          if ((& "$env:SCOOP/shims/flux.exe" --version) -ne "flux $version") { throw 'Scoop version mismatch' }
+      - name: Pack and test Chocolatey install
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = $env:TAG.Substring(1)
+          $hash = (Get-Content dist/flux-blood.json -Raw | ConvertFrom-Json).architecture.'64bit'.hash
+          $install = 'packaging/chocolatey/tools/chocolateyinstall.ps1'
+          (Get-Content $install -Raw).Replace('@SHA256@', $hash) | Set-Content $install
+          choco pack packaging/chocolatey/flux-blood.nuspec --version $version --outputdirectory .
+          choco install flux-blood --source . --version $version --yes --no-progress
+          if ((& "$env:ChocolateyInstall/bin/flux.exe" --version) -ne "flux $version") { throw 'Chocolatey version mismatch' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chocolatey
+          path: flux-blood.*.nupkg
+          if-no-files-found: error

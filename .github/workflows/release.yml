@@ -2,37 +2,185 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish or resume
+        type: string
+        required: true
 
 permissions:
   contents: read
 
-jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
+concurrency:
+  group: flux-release
+  cancel-in-progress: false
 
-  publish:
-    needs: ci
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: validate
+        run: |
+          [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            [[ $GITHUB_REF == refs/heads/main ]]
+          fi
+          git merge-base --is-ancestor "refs/tags/$TAG" origin/main
+          latest=$(git tag --merged origin/main --sort=-v:refname | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sed -n '1p')
+          [[ $TAG == "$latest" ]] || { echo "Refusing to roll back $latest to $TAG"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+
+  release:
+    needs: [ci, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: flux-*
+          path: built
           merge-multiple: true
-
-      - name: Checksum archives and publish GitHub release
-        shell: bash
+      - name: Publish archives and verify release digests
         env:
           GH_TOKEN: ${{ github.token }}
+        run: bash packaging/release.sh
+      - name: Prepare manifests and test bundled npm package
+        run: bash packaging/prepare.sh "$TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/flux-blood*
+          if-no-files-found: error
+          compression-level: 0
+
+  ubuntu:
+    needs: [version, release]
+    uses: ./.github/workflows/ubuntu.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+    secrets:
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+
+  windows-packages:
+    needs: [version, release]
+    uses: ./.github/workflows/windows-packages.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+
+  chocolatey:
+    needs: windows-packages
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chocolatey
+      - name: Submit tested package to Chocolatey
+        shell: pwsh
+        env:
+          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
         run: |
-          archives=(
-            "flux-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
-            "flux-${GITHUB_REF_NAME}-linux-arm64.tar.gz"
-            "flux-${GITHUB_REF_NAME}-macos-arm64.tar.gz"
-          )
-          sha256sum "${archives[@]}" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes "${archives[@]}" SHA256SUMS
+          $ErrorActionPreference = 'Stop'
+          $version = $env:TAG.Substring(1)
+          $feed = "https://community.chocolatey.org/api/v2/Packages(Id='flux-blood',Version='$version')"
+          $response = Invoke-WebRequest $feed -SkipHttpErrorCheck
+          if ($response.StatusCode -eq 200) { Write-Host "Already published: $version"; exit 0 }
+          if ($response.StatusCode -ne 404) { throw "Chocolatey returned $($response.StatusCode)" }
+          if (!$env:CHOCO_API_KEY) { throw 'Missing CHOCO_API_KEY' }
+          choco push "flux-blood.$version.nupkg" --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY
+
+  homebrew:
+    needs: release
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Install and test in a local tap
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          tap="$(brew --repository)/Library/Taps/lynicis/homebrew-test/Formula"
+          mkdir -p "$tap"
+          cp dist/flux-blood.rb "$tap/"
+          brew install lynicis/test/flux-blood
+          brew test lynicis/test/flux-blood
+      - name: Update Homebrew tap
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+        run: bash packaging/publish-manifest.sh homebrew-tap Formula/flux-blood.rb
+
+  scoop:
+    needs: windows-packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Update Scoop bucket
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+        run: bash packaging/publish-manifest.sh scoop-bucket flux-blood.json
+
+  npm:
+    needs: windows-packages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+      - name: Publish and verify npm tarball
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          version=${TAG#v}
+          file=flux-blood-$version.tgz
+          registry=https://registry.npmjs.org/flux-blood/$version
+          status=$(curl -sS -o metadata.json -w '%{http_code}' "$registry")
+          if [[ $status == 404 ]]; then
+            printf '%s\n' "//registry.npmjs.org/:_authToken=$NODE_AUTH_TOKEN" > "$RUNNER_TEMP/npmrc"
+            trap 'rm -f "$RUNNER_TEMP/npmrc"' EXIT
+            NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc" npm publish "$file" --access public --provenance --ignore-scripts
+            curl -fsS --retry 5 --retry-all-errors "$registry" -o metadata.json
+          else
+            [[ $status == 200 ]]
+          fi
+          test "$(jq -r .dist.integrity metadata.json)" = "sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"

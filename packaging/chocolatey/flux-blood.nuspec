@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>flux-blood</id>
+    <version>$version$</version>
+    <title>Flux (Blood)</title>
+    <authors>Emre Sırmalı</authors>
+    <projectUrl>https://github.com/lynicis/flux-blood</projectUrl>
+    <licenseUrl>https://github.com/lynicis/flux-blood/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <summary>Native package manager and test runner for Flutter and Dart</summary>
+    <description>Flux reads pubspec.yaml, resolves packages against pub.dev, runs tests and executes project scripts. This Blood implementation installs the flux command on 64-bit Windows. Remove flux-cli before installing to avoid a command conflict.</description>
+    <releaseNotes>https://github.com/lynicis/flux-blood/releases</releaseNotes>
+    <packageSourceUrl>https://github.com/lynicis/flux-blood/tree/main/packaging/chocolatey</packageSourceUrl>
+    <projectSourceUrl>https://github.com/lynicis/flux-blood</projectSourceUrl>
+    <bugTrackerUrl>https://github.com/lynicis/flux-blood/issues</bugTrackerUrl>
+    <tags>flutter dart package-manager cli</tags>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

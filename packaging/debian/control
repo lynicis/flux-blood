@@ -1,0 +1,20 @@
+Source: flux-blood
+Section: devel
+Priority: optional
+Maintainer: Emre Sırmalı <lynicis@protonmail.com>
+Build-Depends: debhelper-compat (= 13), clang-21, libcurl4-openssl-dev
+Standards-Version: 4.7.3
+Rules-Requires-Root: no
+Homepage: https://github.com/lynicis/flux-blood
+Vcs-Git: https://github.com/lynicis/flux-blood.git
+Vcs-Browser: https://github.com/lynicis/flux-blood
+
+Package: flux-blood
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}, ca-certificates
+Recommends: git
+Conflicts: flux
+Description: native package manager and test runner for Flutter and Dart
+ Flux resolves Dart dependencies, shares the existing Pub cache, and runs
+ project scripts. It can run Dart tests without an SDK and drives tests in
+ Flutter projects with the installed Flutter SDK.

@@ -1,0 +1,5 @@
+flux-blood (0.3.0-1~resolute1) resolute; urgency=medium
+
+  * Initial Ubuntu PPA release.
+
+ -- Emre Sırmalı <lynicis@protonmail.com>  Fri, 01 Jan 2027 10:29:36 +0300

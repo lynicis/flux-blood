@@ -1,0 +1,39 @@
+#!/usr/bin/make -f
+
+DEB_BUILD_MAINT_OPTIONS = hardening=+all
+include /usr/share/dpkg/default.mk
+
+builddir := debian/build
+ir_dir := blood-ir/$(DEB_HOST_ARCH)
+ir_target := $(if $(filter amd64,$(DEB_HOST_ARCH)),x86_64,aarch64)-unknown-linux-gnu
+ir := $(wildcard $(ir_dir)/*.ll)
+objects := $(patsubst $(ir_dir)/%.ll,$(builddir)/%.o,$(ir))
+objects += $(addprefix $(builddir)/,cancel.o transport.o ipc.o)
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	test -n "$(ir)"
+	$(MAKE) -f debian/rules $(DEB_BUILD_OPTION_PARALLEL:%=-j%) $(builddir)/flux
+
+override_dh_auto_test:
+	debian/tests/cli $(builddir)/flux
+
+override_dh_auto_install:
+	install -D -m 0755 $(builddir)/flux debian/flux-blood/usr/bin/flux
+
+override_dh_auto_clean:
+	rm -rf $(builddir)
+
+$(builddir)/flux: $(objects)
+	$(CC) $(LDFLAGS) -o $@ $^ -lcurl -pthread -lm
+
+$(builddir)/%.o: $(ir_dir)/%.ll | $(builddir)
+	clang-21 --target=$(ir_target) $(filter -O%,$(CFLAGS)) -c $< -o $@
+
+$(builddir)/%.o: %.c | $(builddir)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -c $< -o $@
+
+$(builddir):
+	mkdir -p $@

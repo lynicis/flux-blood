@@ -2,6 +2,20 @@
 
 Flux is a native package manager and test runner written in [Blood](https://blood-lang.org/). It reads your existing `pubspec.yaml`, shares the pub cache, and keeps compatible versions from `pubspec.lock`.
 
+## Install
+
+The package is `flux-blood`; the command is `flux`. Remove any other installation that provides `flux` first.
+
+| Channel | Install |
+| --- | --- |
+| Homebrew (Apple Silicon or Linux) | `brew install lynicis/tap/flux-blood` |
+| Scoop (Windows x64) | `scoop bucket add lynicis https://github.com/lynicis/scoop-bucket` then `scoop install lynicis/flux-blood` |
+| Chocolatey (Windows x64) | `choco install flux-blood` |
+| Ubuntu 26.04 (amd64 or arm64) | `sudo add-apt-repository ppa:lynicis/flux-blood && sudo apt update && sudo apt install flux-blood` |
+| npm | `npm install -g flux-blood` |
+
+The npm package bundles binaries for Apple Silicon, Windows x64 and glibc Linux x64/arm64. Linux requires `libcurl.so.4`. Run `flux --version` to check the installation.
+
 ## Build from source
 
 Install [Blood](https://github.com/anomalyco/blood#get-started) and the libcurl development headers. This project pins Blood `0.0.25` in [package.blood](package.blood).

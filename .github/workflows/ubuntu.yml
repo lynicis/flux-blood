@@ -1,0 +1,152 @@
+name: Ubuntu PPA
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
+    secrets:
+      GPG_PRIVATE_KEY:
+        required: true
+      GPG_PASSPHRASE:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ubuntu-ppa-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      BLOOD_TOOLCHAIN: local
+    steps:
+      - name: Validate release tag
+        run: |
+          if [[ ! $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Expected a vX.Y.Z release tag, got %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          echo "DEB_VERSION=${RELEASE_TAG#v}-1~resolute1" >> "$GITHUB_ENV"
+
+      - name: Check out workflow packaging
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: workflow
+          persist-credentials: false
+
+      - name: Check existing Launchpad upload
+        id: ppa
+        run: |
+          state=$(workflow/packaging/ubuntu/ppa-status.sh "$DEB_VERSION")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - name: Check out tagged source
+        if: steps.ppa.outputs.state == 'missing'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: source
+          persist-credentials: false
+
+      - name: Install source packaging dependencies and libcurl headers
+        if: steps.ppa.outputs.state == 'missing'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends devscripts dpkg-dev dput libcurl4-openssl-dev
+
+      - name: Install pinned Blood toolchain
+        if: steps.ppa.outputs.state == 'missing'
+        working-directory: source
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' package.blood)
+          if [[ "$version" != 0.0.25 ]]; then
+            echo 'Update the Blood pins in CI and Ubuntu packaging to match package.blood.' >&2
+            exit 1
+          fi
+          archive="blood-$version-linux-x86_64.tar.gz"
+          install_dir="$RUNNER_TEMP/blood"
+          mkdir -p "$install_dir"
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$archive"
+          printf '%s  %s\n' 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          test -s "$install_dir/std-store/sysroot.k2"
+          "$install_dir/blood" --version
+          echo "$install_dir" >> "$GITHUB_PATH"
+
+      - name: Fetch locked dependencies from the release
+        if: steps.ppa.outputs.state == 'missing'
+        working-directory: source
+        run: |
+          blood pkg fetch
+          git diff --exit-code HEAD -- package.lock
+
+      - name: Build unsigned Ubuntu source package
+        if: steps.ppa.outputs.state == 'missing'
+        id: source
+        run: |
+          packaging="$GITHUB_WORKSPACE/workflow/packaging/ubuntu"
+          "$packaging/stage-source.sh" "$RELEASE_TAG" "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/ubuntu"
+          cd "$RUNNER_TEMP/ubuntu/flux-blood-${RELEASE_TAG#v}"
+          if [[ $(dpkg-parsechangelog -S Version) != "$DEB_VERSION" ]]; then
+            DEBFULLNAME='Emre Sırmalı' DEBEMAIL=lynicis@protonmail.com \
+              dch --newversion "$DEB_VERSION" --distribution resolute --force-distribution "Package $RELEASE_TAG."
+          fi
+          # The freshly staged tree needs no clean; Launchpad installs Resolute binary build dependencies.
+          dpkg-buildpackage -S -nc -sa -d -us -uc
+          # An upload outside this workflow can appear while we build.
+          state=$("$packaging/ppa-status.sh" "$DEB_VERSION")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - name: Sign source package
+        if: steps.source.outputs.state == 'missing'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          umask 077
+          GNUPGHOME=$(mktemp -d "$RUNNER_TEMP/flux-gpg.XXXXXX")
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent; rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s\n' "$GPG_PASSPHRASE" > "$GNUPGHOME/passphrase"
+          printf 'batch\npinentry-mode loopback\npassphrase-file %s/passphrase\n' "$GNUPGHOME" > "$GNUPGHOME/gpg.conf"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --import
+          key=$(gpg --with-colons --list-secret-keys | awk -F: '$1 == "sec" { primary = 1 } $1 == "fpr" && primary { print $10; primary = 0 }')
+          if [[ ! $key =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo 'GPG_PRIVATE_KEY must contain one signing key.' >&2
+            exit 1
+          fi
+          debsign -k"$key" "$RUNNER_TEMP/ubuntu/flux-blood_${DEB_VERSION}_source.changes"
+          gpg --export "$key" > "$RUNNER_TEMP/flux-public.gpg"
+
+      - name: Upload to Launchpad
+        if: steps.source.outputs.state == 'missing'
+        run: |
+          gpg --batch --import "$RUNNER_TEMP/flux-public.gpg"
+          dput -P ppa:lynicis/flux-blood "$RUNNER_TEMP/ubuntu/flux-blood_${DEB_VERSION}_source.changes"
+
+      - name: Wait for Launchpad builds
+        timeout-minutes: 17
+        run: |
+          for attempt in {1..30}; do
+            state=$(workflow/packaging/ubuntu/ppa-status.sh "$DEB_VERSION")
+            if [[ $state == published ]]; then
+              echo "Launchpad: flux-blood $DEB_VERSION built on amd64 and arm64." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if (( attempt < 30 )); then sleep 30; fi
+          done
+          printf 'Launchpad did not finish flux-blood %s (last state: %s).\n' "$DEB_VERSION" "$state" >&2
+          exit 1
