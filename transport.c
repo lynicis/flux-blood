@@ -133,7 +133,7 @@ uint64_t flux_http_get(const uint8_t *url, size_t url_len, const uint8_t *etag,
     CURLcode code;
 #define OPT(key, value) do { code = CURL_API(easy_setopt)(curl, (key), (value)); if (code) goto curl_error; } while (0)
     OPT(CURLOPT_URL, address);
-    OPT(CURLOPT_USERAGENT, "flux/0.3.0 (native pub client)");
+    OPT(CURLOPT_USERAGENT, "flux/0.3.1 (native pub client)");
     OPT(CURLOPT_HTTPHEADER, headers);
     OPT(CURLOPT_NOSIGNAL, 1L);
     OPT(CURLOPT_TIMEOUT, json ? 60L : 120L);

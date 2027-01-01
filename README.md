@@ -81,20 +81,36 @@ Run `flux --help` for the full command list. For help with a specific command, u
 
 ## Benchmarks
 
-Median wall time on an Apple M5 running macOS 27.3.1. The comparison uses a release build of this source tree and the [Rust 0.3.0 macOS arm64 release](https://github.com/lynicis/flux/releases/tag/v0.3.0). Both executables are named `flux`.
+Median wall time relative to **flux-blood 0.3.1** on an Apple M5 running macOS 27.3.1. A value of 2× means the command took twice as long as flux-blood.
 
 | Tool | First install (no lockfile) | Repeat (unchanged project) | 100 standalone Dart tests |
 | --- | ---: | ---: | ---: |
-| flux-blood (source) | 4.96 ms | 2.94 ms | 3.37 ms |
-| flux 0.3.0 (Rust) | 5.25 ms | 3.59 ms | 3.87 ms |
-| Dart 3.14.4 | 105.10 ms | 105.35 ms | — |
-| Flutter 3.50.4 | 438.39 ms | 438.45 ms | — |
+| flux-blood 0.3.1 (Blood) | 1.00× | 1.00× | 1.00× |
+| [flux 0.3.0 (Rust)](https://github.com/lynicis/flux/releases/tag/v0.3.0) | 1.01× | 1.17× | 1.11× |
+| Dart 3.14.4 | 20.27× | 34.44× | — |
+| Flutter 3.50.4 | 85.35× | 145.45× | — |
+
+### Benchmark output
+
+```text
+Median of 20 runs after 3 warm-ups
+flux-blood: first get 5.19 ms, repeat get 3.07 ms
+flux: first get 5.24 ms, repeat get 3.59 ms
+dart: first get 105.22 ms, repeat get 105.74 ms
+flutter: first get 442.96 ms, repeat get 446.54 ms
+flux-blood: 100 tests 3.60 ms
+flux: 100 tests 3.98 ms
+```
+
+The first install differed by just 0.05 ms between the two Flux builds. Expect that order to vary between runs.
 
 Each tool gets a fresh copy of the same pure Dart project per round, with 10 direct and 10 transitive path dependencies plus a local `test` dev dependency. The [benchmark](benchmark.py) uses separate temporary caches, rotates tool order and checks the resolved packages and lockfiles. Timings include CLI startup, not project setup or validation. This comparison does not measure registry downloads or Flutter builds.
 
 The install columns measure `flux get`, `dart pub get` and `flutter pub get`. Only the two Flux runners execute `flux test test/square_test.dart`, with 100 arithmetic tests in one file.
 
-To reproduce, extract the Rust executable separately and make sure `dart` and `flutter` are on your `PATH`. With the [build prerequisites](#build-from-source) installed, run from the repository root:
+### Reproduce the benchmark
+
+Both Flux executables are named `flux`. Extract the Rust executable separately and make sure `dart` and `flutter` are on your `PATH`. With the [build prerequisites](#build-from-source) installed, run from the repository root:
 
 ```sh
 mkdir -p bin
@@ -102,4 +118,4 @@ blood --frozen build --release -o bin/flux
 python3 benchmark.py --rust /path/to/rust/flux
 ```
 
-Omit `--rust` to compare only Blood, Dart and Flutter. The script reports the median of 20 runs per workload after three warm-ups.
+Omit `--rust` to compare only Blood, Dart and Flutter.

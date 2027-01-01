@@ -1,6 +1,6 @@
 {
   "name": "flux-blood",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Native package manager, test runner, and script runner for Flutter and Dart",
   "license": "MIT",
   "author": "Emre Sırmalı",

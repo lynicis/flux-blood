@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: flux-blood
-Source: https://github.com/lynicis/flux-blood/tree/v0.3.0
+Source: https://github.com/lynicis/flux-blood/tree/v0.3.1
 Comment: The source tarball omits the tracked prebuilt flux executable.
  It adds generic amd64 and arm64 textual LLVM IR generated with Blood 0.0.25.
  The Blood sources in vendor/blood come from

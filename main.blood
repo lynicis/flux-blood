@@ -20,7 +20,7 @@ fn run(argv: Vec<str>) -> i32
     if argv.len() == 1 && argv[0] == "__flux_compiler_daemon_v1" { return flux.flutter.daemon()? }
     let opts = parse(argv)?
     let cmd = opts.command
-    if opts.version { std.sys.Stdio.write_out("flux 0.3.0\n")?; return 0 }
+    if opts.version { std.sys.Stdio.write_out("flux 0.3.1\n")?; return 0 }
     if argv.is_empty() { std.sys.Stdio.write_err_bytes(help_text(""))?; return 2 }
     if opts.help { std.sys.Stdio.write_out(help_text(cmd))?; return 0 }
     let start = if opts.directory.is_empty() { std.sys.Fs.resolve(".")? }

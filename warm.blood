@@ -35,7 +35,7 @@ fn cache_key(root: str, cache: str, sdk: flux.project.Sdk, inputs: Snapshot, ent
     let hash = std.crypto.Sha256.new()
     hash_part(mut hash, "flux-warm-2")
     hash_part(mut hash, root)
-    hash_part(mut hash, "0.3.0")
+    hash_part(mut hash, "0.3.1")
     hash_part(mut hash, cache)
     hash_part(mut hash, sdk.dart)
     hash_part(mut hash, sdk.root)

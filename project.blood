@@ -225,7 +225,7 @@ pub fn load(root: str, dart_version: str, verbose: bool) -> flux.Project
     if verbose {
         let root_version = explicit_version(text)
         let flutter = if sdk.flutter == "" { "none" } else { sdk.flutter.clone() }
-        std.sys.Stdio.eprintln("flux 0.3.0")
+        std.sys.Stdio.eprintln("flux 0.3.1")
         std.sys.Stdio.eprintln("project: $root (${spec.name} $root_version)")
         std.sys.Stdio.eprintln("Dart ${sdk.dart} / Flutter $flutter")
         std.sys.Stdio.eprintln("pub cache: $cache")
