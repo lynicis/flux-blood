@@ -4,15 +4,36 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    char *data;
-    size_t len, capacity, limit;
-} Buffer;
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <pthread.h>
 
-typedef struct {
-    Buffer body, headers;
-    int32_t status;
-} Response;
+// Loading system curl pulls in hundreds of frameworks, even for local commands.
+#define CURL_SYMBOLS(X) \
+    X(global_init) X(easy_init) X(easy_setopt) X(easy_perform) X(easy_getinfo) \
+    X(easy_cleanup) X(slist_append) X(slist_free_all)
+#define DECLARE(name) static __typeof__(&curl_##name) api_##name;
+CURL_SYMBOLS(DECLARE)
+#undef DECLARE
+#define CURL_API(name) api_##name
+
+static int curl_ready;
+
+static void init_curl(void) {
+    void *lib = dlopen("/usr/lib/libcurl.4.dylib", RTLD_LOCAL | RTLD_LAZY);
+    if (!lib) return;
+#define LOAD(name) if (!(api_##name = dlsym(lib, "curl_" #name))) return;
+    CURL_SYMBOLS(LOAD)
+#undef LOAD
+    curl_ready = CURL_API(global_init)(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+}
+
+static int ready(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    return pthread_once(&once, init_curl) == 0 && curl_ready;
+}
+#else
+#define CURL_API(name) curl_##name
 
 static int ready(void) {
     // The process owns the curl runtime; request handles may run concurrently.
@@ -24,6 +45,17 @@ static int ready(void) {
     do { start = atomic_load(&state); } while (start == 1);
     return start == 2;
 }
+#endif
+
+typedef struct {
+    char *data;
+    size_t len, capacity, limit;
+} Buffer;
+
+typedef struct {
+    Buffer body, headers;
+    int32_t status;
+} Response;
 
 static size_t collect(Buffer *buf, const char *data, size_t n) {
     if (n > buf->limit - buf->len) return 0;
@@ -81,25 +113,25 @@ uint64_t flux_http_get(const uint8_t *url, size_t url_len, const uint8_t *etag,
     response->body.limit = (size_t)limit;
     response->headers.limit = 128 * 1024;
     response->status = -CURLE_FAILED_INIT;
-    CURL *curl = curl_easy_init();
+    CURL *curl = CURL_API(easy_init)();
     char *address = copy_string(url, url_len);
     struct curl_slist *headers = NULL;
     if (!curl || !address) goto finish;
     if (json) {
-        headers = curl_slist_append(NULL, "Accept: application/vnd.pub.v2+json");
+        headers = CURL_API(slist_append)(NULL, "Accept: application/vnd.pub.v2+json");
         if (!headers) goto finish;
         if (etag_len) {
             if (memchr(etag, 0, etag_len) || memchr(etag, '\r', etag_len) || memchr(etag, '\n', etag_len)) goto finish;
             char condition[8208] = "If-None-Match: ";
             memcpy(condition + 15, etag, etag_len);
             condition[15 + etag_len] = 0;
-            struct curl_slist *next = curl_slist_append(headers, condition);
+            struct curl_slist *next = CURL_API(slist_append)(headers, condition);
             if (!next) goto finish;
             headers = next;
         }
     }
     CURLcode code;
-#define OPT(key, value) do { code = curl_easy_setopt(curl, (key), (value)); if (code) goto curl_error; } while (0)
+#define OPT(key, value) do { code = CURL_API(easy_setopt)(curl, (key), (value)); if (code) goto curl_error; } while (0)
     OPT(CURLOPT_URL, address);
     OPT(CURLOPT_USERAGENT, "flux/0.3.0 (native pub client)");
     OPT(CURLOPT_HTTPHEADER, headers);
@@ -124,10 +156,10 @@ uint64_t flux_http_get(const uint8_t *url, size_t url_len, const uint8_t *etag,
     OPT(CURLOPT_HEADERFUNCTION, header_cb);
     OPT(CURLOPT_HEADERDATA, response);
 #undef OPT
-    code = curl_easy_perform(curl);
+    code = CURL_API(easy_perform)(curl);
     if (code) goto curl_error;
     long status = 0;
-    code = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    code = CURL_API(easy_getinfo)(curl, CURLINFO_RESPONSE_CODE, &status);
     if (code) goto curl_error;
     response->status = (int32_t)status;
     goto finish;
@@ -135,8 +167,8 @@ uint64_t flux_http_get(const uint8_t *url, size_t url_len, const uint8_t *etag,
 curl_error:
     response->status = -(int32_t)code;
 finish:
-    curl_slist_free_all(headers);
-    if (curl) curl_easy_cleanup(curl);
+    CURL_API(slist_free_all)(headers);
+    if (curl) CURL_API(easy_cleanup)(curl);
     free(address);
     return (uint64_t)(uintptr_t)response;
 }

@@ -45,22 +45,22 @@ test "warm hit repairs graph without rewriting metadata, but rejects stale and p
         let valid = std.sys.Fs.read_text(entry)?
         let annotated = valid.replace("{\"key\":", "{\"untouched_on_hit\":true,\"key\":")
         std.sys.write_text(entry, annotated)?
-        assert flux.warm.restore_in(warm, root, cache, sdk)?
+        assert flux.warm.restore_in(warm, root, cache, sdk.dart)?
         assert std.sys.Fs.read_text(entry)? == annotated
         std.sys.write_text(entry, valid.replace("package_graph", "old_graph"))?
-        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        assert !flux.warm.restore_in(warm, root, cache, sdk.dart)?
         let partial = std.json.decode<WarmEntry>(valid)?
         partial.packages.pop()?
         std.sys.write_text(entry, std.json.encode(partial))?
-        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        assert !flux.warm.restore_in(warm, root, cache, sdk.dart)?
         std.sys.write_text(entry, valid)?
-        assert !flux.warm.restore_in(warm, root, cache, flux.project.Sdk { dart: "3.14.3" })?
+        assert !flux.warm.restore_in(warm, root, cache, "3.14.3")?
         std.sys.Fs.remove(std.path.join(hosted, "pubspec.yaml"))?
-        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        assert !flux.warm.restore_in(warm, root, cache, sdk.dart)?
         std.sys.write_text(std.path.join(hosted, "pubspec.yaml"), hosted_text)?
         std.sys.write_text(std.path.join(dep, "pubspec.yaml"), "${dep_text}description: updated\n")?
-        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        assert !flux.warm.restore_in(warm, root, cache, sdk.dart)?
         std.sys.Fs.remove(std.path.join(dep, "pubspec.yaml"))?
-        assert !flux.warm.restore_in(warm, root, cache, sdk)?
+        assert !flux.warm.restore_in(warm, root, cache, sdk.dart)?
     }
 }

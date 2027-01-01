@@ -93,19 +93,18 @@ pub fn restore(root: str, dart_version: str) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { flux.Error, std.sys.IoError } {
     let dir = warm_dir()
     if dir == "" { return false }
-    let sdk = flux.project.detect_sdk(dart_version)?
-    let cache = flux.project.cache_root()?
-    restore_in(dir, root, cache, sdk)?
+    restore_in(dir, root, flux.project.cache_root()?, dart_version)?
 }
 
-fn restore_in(dir: str, root: str, cache: str, sdk: flux.project.Sdk) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn restore_in(dir: str, root: str, cache: str, dart_version: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { flux.Error, std.sys.IoError } {
     let raw: Option<str> = try std.sys.Fs.read_text(cache_file(dir, root))
     let .Some(text) = raw else { return false }
     let parsed: Option<WarmEntry> = try std.json.decode<WarmEntry>(text)
     let .Some(entry) = parsed else { return false }
     let current: Option<Snapshot> = try read_snapshot(root)
     let .Some(inputs) = current else { return false }
+    let sdk = flux.project.detect_sdk(dart_version)?
     if entry.key != cache_key(root, cache, sdk, inputs, entry) { return false }
     for volatile in entry.volatile {
         let .Some(current) = stat_volatile(volatile.path) else { return false }

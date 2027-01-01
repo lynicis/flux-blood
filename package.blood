@@ -5,8 +5,9 @@ Package {
     entry: "flux.main"
     ffi: Ffi {
         symbols: ["flux_interrupt_*", "flux_interrupted", "flux_group_*", "flux_http_*", "flux_ipc_*"]
-        common: Link { c_sources: ["cancel.c", "transport.c", "ipc.c"], libs: ["curl"] }
-        windows: Link { libs: ["advapi32"] }
+        common: Link { c_sources: ["cancel.c", "transport.c", "ipc.c"] }
+        linux: Link { libs: ["curl"] }
+        windows: Link { libs: ["curl", "advapi32"] }
     }
     deps: [
         Dep { name: "yaml", source: .Blood }
