@@ -23,18 +23,23 @@ jobs:
         with:
           name: packages
           path: dist
-      - name: Test npm and Scoop installs
+      - name: Test npm install
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $version = $env:TAG.Substring(1)
           npm install --offline --ignore-scripts --prefix npm-test "./dist/flux-blood-$version.tgz"
           if ((& ./npm-test/node_modules/.bin/flux.cmd --version) -ne "flux $version") { throw 'npm version mismatch' }
-          $env:SCOOP = "$env:RUNNER_TEMP/scoop"
-          $scoop = "$env:SCOOP/apps/scoop/current"
-          git clone --no-checkout https://github.com/ScoopInstaller/Scoop.git $scoop
-          git -C $scoop checkout --detach fdd8f6a77e42e9650a53b0a6f033b92f263e6dc5
-          & "$scoop/bin/scoop.ps1" install ./dist/flux-blood.json
+      - name: Test Scoop install
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = $env:TAG.Substring(1)
+          $env:SCOOP = "$env:RUNNER_TEMP\scoop"
+          $installer = "$env:RUNNER_TEMP\install-scoop.ps1"
+          Invoke-WebRequest https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1 -OutFile $installer
+          pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -RunAsAdmin -ScoopDir $env:SCOOP
+          & "$env:SCOOP\shims\scoop.cmd" install --no-update-scoop (Resolve-Path ./dist/flux-blood.json).Path
           if ((& "$env:SCOOP/shims/flux.exe" --version) -ne "flux $version") { throw 'Scoop version mismatch' }
       - name: Pack and test Chocolatey install
         shell: pwsh
