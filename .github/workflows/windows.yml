@@ -36,7 +36,7 @@ jobs:
           if ((Get-FileHash $zip).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') { throw 'Bad Blood checksum' }
           Expand-Archive $zip "$env:RUNNER_TEMP/blood"
           "$env:RUNNER_TEMP/blood/bin" >> $env:GITHUB_PATH
-          vcpkg install 'curl[core,schannel]:x64-windows'
+          vcpkg install 'curl[core,ssl]:x64-windows'
       - name: Build and test packaged executable
         working-directory: source
         shell: pwsh
